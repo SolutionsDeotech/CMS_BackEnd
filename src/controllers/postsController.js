@@ -1,9 +1,11 @@
+import crypto from 'node:crypto'
 import mongoose from 'mongoose'
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import { sendSuccess, slugify, paginate, calculateReadTime, formatPostDate } from '../utils/helpers.js'
 import store from '../services/store.js'
 import Post from '../models/Post.js'
+import AnalyticsEvent from '../models/AnalyticsEvent.js'
 import Client from '../models/Client.js'
 import { isDbConnected } from '../config/db.js'
 import { dispatchWebhook, stageWebhookOutbox, dispatchImmediateOutboxDelivery } from '../services/webhookService.js'
@@ -293,7 +295,13 @@ export const getPosts = asyncHandler(async (req, res, next) => {
     } else {
       // Authenticated users preserve existing filtering capabilities
       if (status && status !== 'all') {
-        filter.status = status
+        if (status === 'pending') {
+          filter.status = { $in: ['pending', 'pending_review'] }
+        } else if (status === 'trash') {
+          filter.status = { $in: ['trash', 'trashed', 'archived'] }
+        } else {
+          filter.status = status
+        }
       }
     }
 
@@ -486,6 +494,33 @@ export const getPostByIdOrSlug = asyncHandler(async (req, res, next) => {
 
   if (!post) {
     return next(new AppError(`Blog post not found with identifier: ${idOrSlug}`, 404))
+  }
+
+  // Record real first-party public pageview & visitor/device/source analytics (non-blocking)
+  if (!user && post.status === 'published' && isDbConnected()) {
+    const resolvedClient = post.clientId || clientId || 'global'
+    const resolvedPostId = String(post.customId || post._id || post.id)
+    const today = new Date().toISOString().split('T')[0]
+    const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown'
+    const ua = String(req.headers['user-agent'] || '')
+    const ref = String(req.headers['referer'] || req.headers['referrer'] || '').toLowerCase()
+    const visitorHash = crypto.createHash('sha256').update(`${ip}|${ua}|${today}`).digest('hex').slice(0, 16)
+    const device = /tablet|ipad/i.test(ua) ? 'Tablet' : /mobile|android|iphone/i.test(ua) ? 'Mobile' : 'Desktop'
+    let source = 'Direct'
+    if (ref) {
+      if (/google\.|bing\.|yahoo\.|duckduckgo\.|ecosia\./i.test(ref)) source = 'Organic Search'
+      else if (/instagram\.|facebook\.|fb\.com|twitter\.|x\.com|linkedin\.|t\.co|pinterest\./i.test(ref)) source = 'Social Media'
+      else source = 'Referral'
+    }
+    Post.updateOne({ _id: post._id }, { $inc: { views: 1 } }).catch(() => {})
+    AnalyticsEvent.create({
+      clientId: resolvedClient,
+      postId: resolvedPostId,
+      date: today,
+      visitorHash,
+      source,
+      device,
+    }).catch(() => {})
   }
 
   // Cross-tenant protection for authenticated non-global-admin users

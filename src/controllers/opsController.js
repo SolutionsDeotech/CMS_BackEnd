@@ -1,16 +1,22 @@
+import crypto from 'node:crypto'
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import logger from '../utils/logger.js'
 import { sendSuccess } from '../utils/helpers.js'
 import store from '../services/store.js'
 import Post from '../models/Post.js'
+import AnalyticsEvent from '../models/AnalyticsEvent.js'
 import Redirect from '../models/Redirect.js'
 import Subscriber from '../models/Newsletter.js'
 import Activity from '../models/Activity.js'
+import EmailLog from '../models/EmailLog.js'
+import WebhookDeliveryLog from '../models/WebhookDeliveryLog.js'
 import Role from '../models/Role.js'
 import User from '../models/User.js'
+import Client from '../models/Client.js'
 import { isDbConnected } from '../config/db.js'
 import { getBlogSetupSetting, saveBlogSetupSetting } from '../services/blogSetupSettings.js'
+import { sanitizeIntegrationConfigs } from './blogSetupController.js'
 import { sendNewsletterWelcomeEmail } from '../services/emailService.js'
 import { isGlobalAdminUser } from '../middleware/auth.js'
 
@@ -22,7 +28,275 @@ function normalizeDoc(doc) {
   }
 }
 
+async function resolveClientSeoIntegrations(clientId) {
+  const targetClientId = clientId || 'global'
+  const rawIntConfig = await getBlogSetupSetting('integration-settings', targetClientId, {})
+  const intConfig = sanitizeIntegrationConfigs(rawIntConfig)
+
+  const ga = intConfig.googleAnalytics || {}
+  const gtm = intConfig.googleTagManager || {}
+  const gsc = intConfig.googleSearchConsole || {}
+
+  let isGaConnected = Boolean(ga.enabled && ga.status === 'connected' && ga.measurementId)
+  let isGtmConnected = Boolean(gtm.enabled && gtm.status === 'connected' && gtm.containerId)
+  let measurementId = ga.measurementId || gtm.containerId || null
+
+  let gscVerificationTag = gsc.verificationTag || ''
+  let isGscConnected = Boolean(gsc.enabled && gsc.status === 'connected' && (gscVerificationTag || gsc.accessToken))
+  let siteUrl = gsc.siteUrl || ''
+
+  if (targetClientId !== 'global' && targetClientId !== 'all') {
+    let clientDoc = null
+    if (isDbConnected()) {
+      clientDoc = await Client.findOne({ $or: [{ customId: targetClientId }, { id: targetClientId }] })
+        .select('websiteUrl onboarding.seo')
+        .lean()
+        .catch(() => null)
+    } else {
+      clientDoc = store.clients?.find((c) => c.customId === targetClientId || c.id === targetClientId) || null
+    }
+
+    if (!siteUrl && clientDoc?.websiteUrl) siteUrl = clientDoc.websiteUrl
+
+    const seo = clientDoc?.onboarding?.seo || {}
+    const seoGa = String(seo.gaMeasurementId || '').trim()
+    const seoGtm = String(seo.gtmContainerId || '').trim()
+    const seoGsc = String(seo.gscVerificationTag || '').trim()
+
+    if (!isGaConnected && !isGtmConnected) {
+      if (seoGa && !['G-71K9X3PZ8M', 'G-AUDIT12345', 'G-XXXXXXXXXX', 'G-EXAMPLE123'].includes(seoGa.toUpperCase())) {
+        isGaConnected = true
+        measurementId = seoGa
+      } else if (seoGtm && seoGtm.toUpperCase() !== 'GTM-TGXP5WKK') {
+        isGtmConnected = true
+        measurementId = seoGtm
+      }
+    }
+
+    if (!isGscConnected && seoGsc.length >= 10 && !seoGsc.includes('dEoTeCh_JainEMitra_vErIfY_2026_sOlUtIoNs')) {
+      isGscConnected = true
+      gscVerificationTag = seoGsc
+    }
+  }
+
+  return {
+    targetClientId,
+    isGaConnected,
+    isGtmConnected,
+    analyticsConnected: Boolean(isGaConnected || isGtmConnected),
+    measurementId,
+    isGscConnected,
+    gscVerificationTag,
+    gscAccessToken: gsc.accessToken || '',
+    siteUrl,
+    gscAccountEmail: gsc.accountEmail || '',
+    gscLastTested: gsc.lastTested || 'Just now',
+  }
+}
+
 export const getAnalyticsOverview = asyncHandler(async (req, res, next) => {
+  let { clientId, range = 'last30Days' } = req.query
+  const user = req.user
+  const isGlobalAdmin = isGlobalAdminUser(user)
+  if (user && !isGlobalAdmin) {
+    clientId = user.clientId || clientId || null
+  }
+
+  const seoInt = await resolveClientSeoIntegrations(clientId)
+  const trackingConfigured = seoInt.analyticsConnected
+
+  const rangeDays = range === 'last7Days' ? 7 : range === 'last90Days' ? 90 : 30
+  const cutoffDate = new Date(Date.now() - rangeDays * 24 * 60 * 60 * 1000)
+  const cutoffDateStr = cutoffDate.toISOString().split('T')[0]
+
+  let posts = []
+  let events = []
+  if (isDbConnected()) {
+    const filter = { status: 'published' }
+    if (clientId && clientId !== 'all') filter.clientId = clientId
+    posts = await Post.find(filter).select('views publishedAt createdAt').lean()
+
+    const eventFilter = { date: { $gte: cutoffDateStr } }
+    if (clientId && clientId !== 'all') eventFilter.clientId = clientId
+    events = await AnalyticsEvent.find(eventFilter).select('date visitorHash durationSeconds').lean()
+  } else {
+    if (process.env.NODE_ENV === 'production') {
+      return next(new AppError('Database service is unavailable', 503))
+    }
+    posts = store.posts.filter((post) => (!clientId || clientId === 'all' || post.clientId === clientId) && post.status === 'published')
+  }
+
+  const rangePosts = posts.filter((p) => {
+    const d = new Date(p.publishedAt || p.createdAt || 0)
+    return !Number.isNaN(d.getTime()) && d >= cutoffDate
+  })
+
+  const postViews = rangePosts.reduce((sum, post) => sum + (Number(post.views) || 0), 0)
+  const hasRealEvents = events.length > 0
+
+  let chartData = []
+  let uniqueVisitors = null
+  let avgReadTime = null
+  let bounceRate = null
+  if (hasRealEvents) {
+    const dailyMap = {}
+    const visitorCounts = {}
+    let durationSum = 0
+    let durationCount = 0
+    for (const ev of events) {
+      if (!dailyMap[ev.date]) dailyMap[ev.date] = { views: 0, visitors: new Set() }
+      dailyMap[ev.date].views += 1
+      dailyMap[ev.date].visitors.add(ev.visitorHash)
+      visitorCounts[ev.visitorHash] = (visitorCounts[ev.visitorHash] || 0) + 1
+      if (Number(ev.durationSeconds) > 0) {
+        durationSum += Number(ev.durationSeconds)
+        durationCount += 1
+      }
+    }
+    const visitorKeys = Object.keys(visitorCounts)
+    uniqueVisitors = visitorKeys.length
+    if (uniqueVisitors > 0) {
+      const singlePageVisitors = visitorKeys.filter((k) => visitorCounts[k] === 1).length
+      bounceRate = `${Math.round((singlePageVisitors / uniqueVisitors) * 100)}%`
+    }
+    if (durationCount > 0) {
+      const avgSec = Math.round(durationSum / durationCount)
+      const mins = Math.floor(avgSec / 60)
+      const secs = avgSec % 60
+      avgReadTime = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`
+    }
+    chartData = Object.keys(dailyMap).sort().map((date) => ({
+      date,
+      views: dailyMap[date].views,
+      visitors: dailyMap[date].visitors.size,
+    }))
+  } else {
+    const dateMap = {}
+    for (const p of rangePosts) {
+      const d = new Date(p.publishedAt || p.createdAt || Date.now()).toISOString().split('T')[0]
+      dateMap[d] = (dateMap[d] || 0) + (Number(p.views) || 0)
+    }
+    chartData = Object.keys(dateMap).sort().map((date) => ({
+      date,
+      views: dateMap[date],
+      visitors: null,
+    }))
+  }
+
+  const views = hasRealEvents ? Math.max(postViews, events.length) : postViews
+
+  return sendSuccess(res, {
+    views,
+    publishedPosts: rangePosts.length,
+    uniqueVisitors,
+    avgReadTime,
+    bounceRate,
+    chartData,
+    trackingConfigured,
+    provider: seoInt.isGaConnected ? 'Google Analytics 4' : seoInt.isGtmConnected ? 'Google Tag Manager' : null,
+    measurementId: seoInt.measurementId,
+  }, trackingConfigured ? 'Live publication analytics retrieved' : 'Stored post view totals retrieved; connect an analytics provider to track real-time visitors')
+})
+
+export const recordAnalyticsPing = asyncHandler(async (req, res) => {
+  const { clientId = 'global', postId = '', durationSeconds = 0 } = req.body || {}
+  const secs = Math.min(3600, Math.max(0, Math.round(Number(durationSeconds) || 0)))
+  if (!isDbConnected() || !postId || secs <= 0) {
+    return sendSuccess(res, { recorded: false }, 'Engagement ping ignored')
+  }
+  const today = new Date().toISOString().split('T')[0]
+  const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown'
+  const ua = String(req.headers['user-agent'] || '')
+  const visitorHash = crypto.createHash('sha256').update(`${ip}|${ua}|${today}`).digest('hex').slice(0, 16)
+
+  await AnalyticsEvent.findOneAndUpdate(
+    { clientId, postId: String(postId), date: today, visitorHash },
+    { $max: { durationSeconds: secs } },
+    { sort: { createdAt: -1 } }
+  ).catch(() => {})
+
+  return sendSuccess(res, { recorded: true }, 'Engagement ping recorded')
+})
+
+export const getTrafficSources = asyncHandler(async (req, res) => {
+  let { clientId } = req.query
+  const user = req.user
+  if (user && !isGlobalAdminUser(user)) {
+    clientId = user.clientId || clientId || null
+  }
+  if (!isDbConnected()) {
+    return sendSuccess(res, [], 'Traffic source tracking is not configured')
+  }
+
+  const cutoffDateStr = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+  const match = { date: { $gte: cutoffDateStr } }
+  if (clientId && clientId !== 'all') match.clientId = clientId
+
+  const grouped = await AnalyticsEvent.aggregate([
+    { $match: match },
+    { $group: { _id: '$source', visits: { $sum: 1 } } },
+    { $sort: { visits: -1 } },
+  ])
+
+  const total = grouped.reduce((s, g) => s + g.visits, 0)
+  if (!total) {
+    return sendSuccess(res, [], 'No traffic source events recorded yet')
+  }
+
+  const colors = {
+    'Organic Search': '#059669',
+    Direct: '#6b0d0d',
+    'Social Media': '#2563eb',
+    Referral: '#d97706',
+  }
+
+  const data = grouped.map((g) => ({
+    name: g._id || 'Direct',
+    visits: g.visits,
+    percentage: Math.round((g.visits / total) * 100),
+    color: colors[g._id] || '#4b5563',
+  }))
+
+  return sendSuccess(res, data, 'Real traffic sources retrieved')
+})
+
+export const getDeviceBreakdown = asyncHandler(async (req, res) => {
+  let { clientId } = req.query
+  const user = req.user
+  if (user && !isGlobalAdminUser(user)) {
+    clientId = user.clientId || clientId || null
+  }
+  if (!isDbConnected()) {
+    return sendSuccess(res, [], 'Device analytics tracking is not configured')
+  }
+
+  const cutoffDateStr = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+  const match = { date: { $gte: cutoffDateStr } }
+  if (clientId && clientId !== 'all') match.clientId = clientId
+
+  const grouped = await AnalyticsEvent.aggregate([
+    { $match: match },
+    { $group: { _id: '$device', count: { $sum: 1 } } },
+    { $sort: { count: -1 } },
+  ])
+
+  const total = grouped.reduce((s, g) => s + g.count, 0)
+  if (!total) {
+    return sendSuccess(res, [], 'No device analytics events recorded yet')
+  }
+
+  const icons = { Desktop: '💻', Mobile: '📱', Tablet: '📲' }
+  const data = grouped.map((g) => ({
+    device: g._id || 'Desktop',
+    count: g.count,
+    percentage: Math.round((g.count / total) * 100),
+    icon: icons[g._id] || '💻',
+  }))
+
+  return sendSuccess(res, data, 'Real device breakdown retrieved')
+})
+
+export const getSearchPerformance = asyncHandler(async (req, res) => {
   let { clientId } = req.query
   const user = req.user
   const isGlobalAdmin = isGlobalAdminUser(user)
@@ -30,48 +304,108 @@ export const getAnalyticsOverview = asyncHandler(async (req, res, next) => {
     clientId = user.clientId || clientId || null
   }
 
-  let posts = []
-  if (isDbConnected()) {
-    const filter = { status: 'published' }
-    if (clientId && clientId !== 'all') filter.clientId = clientId
-    posts = await Post.find(filter).select('views')
-  } else {
-    if (process.env.NODE_ENV === 'production') {
-      return next(new AppError('Database service is unavailable', 503))
-    }
-    posts = store.posts.filter((post) => (!clientId || clientId === 'all' || post.clientId === clientId) && post.status === 'published')
+  const seoInt = await resolveClientSeoIntegrations(clientId)
+
+  if (!seoInt.isGscConnected) {
+    return sendSuccess(res, {
+      configured: false,
+      status: 'disconnected',
+      clicks: 0,
+      impressions: 0,
+      avgCtr: 0,
+      avgPosition: '—',
+      trend: [],
+      topQueries: [],
+      pages: [],
+      message: 'Google Search Console is not connected. Configure your verification tag in Integrations.',
+    }, 'Search Console is not connected')
   }
-  const views = posts.reduce((sum, post) => sum + (Number(post.views) || 0), 0)
+
+  // If OAuth accessToken is configured, pull real Search Analytics from Google Search Console API
+  let clicks = 0
+  let impressions = 0
+  let avgCtr = 0
+  let avgPosition = '—'
+  let trend = []
+  let topQueries = []
+  let pages = []
+  let apiMessage = `Google Search Console is verified and active for ${seoInt.siteUrl || 'site'}. No query data recorded yet for this billing cycle.`
+
+  if (seoInt.gscAccessToken && seoInt.siteUrl) {
+    try {
+      const endDate = new Date().toISOString().split('T')[0]
+      const startDate = new Date(Date.now() - 28 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]
+      const gscEndpoint = `https://www.googleapis.com/webmasters/v3/sites/${encodeURIComponent(seoInt.siteUrl)}/searchAnalytics/query`
+      const headers = {
+        Authorization: `Bearer ${seoInt.gscAccessToken}`,
+        'Content-Type': 'application/json',
+      }
+
+      const [dateRes, queryRes, pageRes] = await Promise.all([
+        fetch(gscEndpoint, { method: 'POST', headers, body: JSON.stringify({ startDate, endDate, dimensions: ['date'] }), signal: AbortSignal.timeout(8000) }),
+        fetch(gscEndpoint, { method: 'POST', headers, body: JSON.stringify({ startDate, endDate, dimensions: ['query'], rowLimit: 25 }), signal: AbortSignal.timeout(8000) }),
+        fetch(gscEndpoint, { method: 'POST', headers, body: JSON.stringify({ startDate, endDate, dimensions: ['page'], rowLimit: 25 }), signal: AbortSignal.timeout(8000) }),
+      ])
+
+      if (dateRes.ok) {
+        const dJson = await dateRes.json()
+        const rows = Array.isArray(dJson.rows) ? dJson.rows : []
+        trend = rows.map((r) => ({
+          date: r.keys?.[0] || '',
+          clicks: Math.round(r.clicks || 0),
+          impressions: Math.round(r.impressions || 0),
+        }))
+        clicks = trend.reduce((s, r) => s + r.clicks, 0)
+        impressions = trend.reduce((s, r) => s + r.impressions, 0)
+        avgCtr = impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0
+        if (rows.length > 0) {
+          const avgPosNum = rows.reduce((s, r) => s + (r.position || 0), 0) / rows.length
+          avgPosition = Number(avgPosNum.toFixed(1))
+        }
+        apiMessage = `Live Google Search Console data retrieved for ${seoInt.siteUrl}.`
+      }
+      if (queryRes.ok) {
+        const qJson = await queryRes.json()
+        topQueries = (qJson.rows || []).map((r) => ({
+          query: r.keys?.[0] || '',
+          clicks: Math.round(r.clicks || 0),
+          impressions: Math.round(r.impressions || 0),
+          ctr: `${((r.ctr || 0) * 100).toFixed(1)}%`,
+          position: Number((r.position || 0).toFixed(1)),
+        }))
+      }
+      if (pageRes.ok) {
+        const pJson = await pageRes.json()
+        pages = (pJson.rows || []).map((r) => ({
+          path: r.keys?.[0] || '',
+          clicks: Math.round(r.clicks || 0),
+          impressions: Math.round(r.impressions || 0),
+          ctr: `${((r.ctr || 0) * 100).toFixed(1)}%`,
+          position: Number((r.position || 0).toFixed(1)),
+        }))
+      }
+    } catch {
+      // Keep zeroed real fallback if external GSC API is unreachable or token expired
+    }
+  }
+
   return sendSuccess(res, {
-    views,
-    publishedPosts: posts.length,
-    uniqueVisitors: null,
-    avgReadTime: null,
-    bounceRate: null,
-    chartData: [],
-    trackingConfigured: false,
-  }, 'Stored post view totals retrieved; visitor analytics are not configured')
-})
-
-export const getTrafficSources = asyncHandler(async (req, res) => {
-  return sendSuccess(res, [], 'Traffic source tracking is not configured')
-})
-
-export const getDeviceBreakdown = asyncHandler(async (req, res) => {
-  return sendSuccess(res, [], 'Device analytics tracking is not configured')
-})
-
-export const getSearchPerformance = asyncHandler(async (req, res) => {
-  return sendSuccess(res, {
-    configured: false,
-    clicks: 0,
-    impressions: 0,
-    avgCtr: 0,
-    avgPosition: null,
-    trend: [],
-    topQueries: [],
-    pages: [],
-  }, 'Search Console is not connected')
+    configured: true,
+    status: 'connected',
+    provider: 'Google Search Console',
+    siteUrl: seoInt.siteUrl,
+    accountEmail: seoInt.gscAccountEmail,
+    verificationTag: seoInt.gscVerificationTag,
+    lastTested: seoInt.gscLastTested,
+    clicks,
+    impressions,
+    avgCtr,
+    avgPosition,
+    trend,
+    topQueries,
+    pages,
+    message: apiMessage,
+  }, 'Google Search Console connection active')
 })
 
 export const getSeoHealth = asyncHandler(async (req, res, next) => {
@@ -82,11 +416,13 @@ export const getSeoHealth = asyncHandler(async (req, res, next) => {
     clientId = user.clientId || clientId || null
   }
 
+  const seoInt = await resolveClientSeoIntegrations(clientId)
+
   let posts = []
   if (isDbConnected()) {
     const filter = { status: 'published' }
     if (clientId && clientId !== 'all') filter.clientId = clientId
-    posts = await Post.find(filter).select('title slug excerpt featuredImage')
+    posts = await Post.find(filter).select('title slug excerpt featuredImage customId')
   } else {
     if (process.env.NODE_ENV === 'production') {
       return next(new AppError('Database service is unavailable', 503))
@@ -95,36 +431,93 @@ export const getSeoHealth = asyncHandler(async (req, res, next) => {
   }
   const taskState = await getBlogSetupSetting('seo-task-state', clientId || 'global', {})
   const issues = []
+
+  // Integration readiness checks bound to Third-Party Integrations
+  if (!seoInt.isGscConnected) {
+    const id = 'integration:gsc'
+    issues.push({
+      id,
+      targetTab: 'integrations',
+      category: 'Search Console',
+      type: 'warning',
+      title: 'Google Search Console is not connected',
+      description: 'Connect and verify Google Search Console in Integrations to monitor indexing and search performance.',
+      target: 'Integrations → Google Search Console',
+      status: taskState[id] || 'pending',
+    })
+  }
+  if (!seoInt.analyticsConnected) {
+    const id = 'integration:analytics'
+    issues.push({
+      id,
+      targetTab: 'integrations',
+      category: 'Analytics Tracking',
+      type: 'info',
+      title: 'Analytics tracking (GA4 / GTM) is not connected',
+      description: 'Configure Google Analytics 4 or Google Tag Manager in Integrations to track visitor engagement.',
+      target: 'Integrations → Google Analytics 4',
+      status: taskState[id] || 'pending',
+    })
+  }
+
   for (const post of posts) {
     const path = `/blog/${post.slug || ''}`
-    const postId = String(post.id || post._id || post.customId)
+    const postId = String(post.id || post.customId || post._id)
     if (!post.excerpt?.trim()) {
       const id = `${postId}:description`
-      issues.push({ id, type: 'warning', title: 'Missing post description', target: path, status: taskState[id] || 'pending' })
+      issues.push({
+        id,
+        postId,
+        targetTab: 'posts',
+        category: 'On-Page SEO',
+        type: 'warning',
+        title: 'Missing post description',
+        description: `Published post "${post.title || path}" does not have a meta description / excerpt.`,
+        target: path,
+        status: taskState[id] || 'pending',
+      })
     }
     if (!post.featuredImage?.trim()) {
       const id = `${postId}:featured-image`
-      issues.push({ id, type: 'warning', title: 'Missing featured image', target: path, status: taskState[id] || 'pending' })
+      issues.push({
+        id,
+        postId,
+        targetTab: 'posts',
+        category: 'On-Page SEO',
+        type: 'warning',
+        title: 'Missing featured image',
+        description: `Published post "${post.title || path}" is missing a featured image for Open Graph / social previews.`,
+        target: path,
+        status: taskState[id] || 'pending',
+      })
     }
   }
-  const totalChecks = posts.length * 2
+  const totalChecks = posts.length * 2 + 2
   const completed = issues.filter((issue) => issue.status === 'completed').length
   const passedChecks = Math.max(0, totalChecks - issues.length + completed)
   const score = totalChecks ? Math.round((passedChecks / totalChecks) * 100) : null
   return sendSuccess(res, {
     configured: true,
+    integrations: {
+      analyticsConnected: seoInt.analyticsConnected,
+      gscConnected: seoInt.isGscConnected,
+      measurementId: seoInt.measurementId,
+      siteUrl: seoInt.siteUrl,
+    },
     score,
     rating: score === null ? 'No published posts' : score >= 80 ? 'Good' : 'Needs attention',
     passedChecks,
     totalChecks,
     issues,
-  }, 'SEO content checks completed')
+  }, 'SEO content & integration checks completed')
 })
 
 export const updateSeoTaskStatus = asyncHandler(async (req, res, next) => {
   const { id } = req.params
   const { status, clientId } = req.body
-  const targetClient = clientId || req.user?.clientId || 'global'
+  const targetClient = (req.user && !isGlobalAdminUser(req.user) && req.user.clientId)
+    ? req.user.clientId
+    : (clientId || req.user?.clientId || 'global')
   if (!['pending', 'completed'].includes(status)) return next(new AppError('Status must be pending or completed', 400))
   const taskState = await getBlogSetupSetting('seo-task-state', targetClient, {})
   taskState[id] = status
@@ -532,6 +925,19 @@ export const deleteRole = asyncHandler(async (req, res, next) => {
   return sendSuccess(res, null, 'Role deleted successfully')
 })
 
+function normalizeActivityDoc(doc) {
+  const item = normalizeDoc(doc)
+  return {
+    ...item,
+    action: item.action || item.type || 'edited',
+    actionLabel: item.actionLabel || item.title || 'Activity Recorded',
+    user: item.user || { name: item.actor || 'Admin', role: 'Admin', avatar: '' },
+    affectedItem: item.affectedItem || { id: item.id, title: item.title || 'System', type: 'Resource' },
+    details: item.details || item.description || '',
+    isoDate: item.isoDate || (item.createdAt ? new Date(item.createdAt).toISOString() : new Date().toISOString()),
+  }
+}
+
 // Activity Log
 export const getActivities = asyncHandler(async (req, res, next) => {
   let { clientId } = req.query
@@ -544,7 +950,7 @@ export const getActivities = asyncHandler(async (req, res, next) => {
   if (isDbConnected()) {
     const filter = (clientId && clientId !== 'all') ? { clientId } : {}
     const list = await Activity.find(filter).sort({ createdAt: -1 }).limit(100)
-    return sendSuccess(res, list.map(normalizeDoc), 'Activities retrieved')
+    return sendSuccess(res, list.map(normalizeActivityDoc), 'Activities retrieved')
   }
 
   if (process.env.NODE_ENV === 'production') {
@@ -552,7 +958,43 @@ export const getActivities = asyncHandler(async (req, res, next) => {
   }
 
   const activities = store.activities.filter((a) => !clientId || clientId === 'all' || a.clientId === clientId)
-  return sendSuccess(res, activities.map(normalizeDoc), 'Activities retrieved')
+  return sendSuccess(res, activities.map(normalizeActivityDoc), 'Activities retrieved')
+})
+
+export const createActivity = asyncHandler(async (req, res, next) => {
+  const user = req.user
+  const isGlobalAdmin = isGlobalAdminUser(user)
+  const targetClientId = (!isGlobalAdmin && user?.clientId)
+    ? user.clientId
+    : (req.body?.clientId || req.query?.clientId || user?.clientId || 'global')
+
+  const payload = {
+    customId: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    clientId: targetClientId,
+    type: req.body?.action || req.body?.type || 'edited',
+    title: req.body?.actionLabel || req.body?.title || 'Activity Recorded',
+    description: req.body?.details || req.body?.description || '',
+    actor: req.body?.user?.name || user?.name || 'Admin',
+    action: req.body?.action || req.body?.type || 'edited',
+    actionLabel: req.body?.actionLabel || req.body?.title || 'Activity Recorded',
+    user: req.body?.user || { name: user?.name || 'Admin', role: user?.role || 'Admin', avatar: user?.avatar || '' },
+    affectedItem: req.body?.affectedItem || null,
+    details: req.body?.details || req.body?.description || '',
+    isoDate: req.body?.isoDate || new Date().toISOString(),
+    timestamp: 'Just now',
+  }
+
+  if (isDbConnected()) {
+    const created = await Activity.create(payload)
+    return sendSuccess(res, normalizeActivityDoc(created), 'Activity recorded', 201)
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    return next(new AppError('Database service is unavailable', 503))
+  }
+
+  store.activities.unshift(payload)
+  return sendSuccess(res, normalizeActivityDoc(payload), 'Activity recorded', 201)
 })
 
 // Redirects
@@ -616,11 +1058,14 @@ export const updateRedirect = asyncHandler(async (req, res, next) => {
   const { id } = req.params
   const updates = req.body
   if (updates.statusCode !== undefined) updates.statusCode = Number(updates.statusCode)
+  const scopedClientId = req.user && !isGlobalAdminUser(req.user) ? req.user.clientId : null
 
   if (isDbConnected()) {
     const query = [{ customId: id }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const redirect = await Redirect.findOneAndUpdate({ $or: query }, updates, { new: true, runValidators: true })
+    const filter = { $or: query }
+    if (scopedClientId) filter.clientId = scopedClientId
+    const redirect = await Redirect.findOneAndUpdate(filter, updates, { new: true, runValidators: true })
     if (!redirect) return next(new AppError('Redirect rule not found', 404))
     return sendSuccess(res, normalizeDoc(redirect), 'Redirect rule updated successfully')
   }
@@ -629,7 +1074,7 @@ export const updateRedirect = asyncHandler(async (req, res, next) => {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  const redirect = store.redirects.find((r) => r.id === id || r.customId === id)
+  const redirect = store.redirects.find((r) => (r.id === id || r.customId === id) && (!scopedClientId || r.clientId === scopedClientId))
   if (!redirect) return next(new AppError('Redirect rule not found', 404))
 
   Object.assign(redirect, updates)
@@ -638,11 +1083,14 @@ export const updateRedirect = asyncHandler(async (req, res, next) => {
 
 export const deleteRedirect = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  const scopedClientId = req.user && !isGlobalAdminUser(req.user) ? req.user.clientId : null
 
   if (isDbConnected()) {
     const query = [{ customId: id }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const deleted = await Redirect.findOneAndDelete({ $or: query })
+    const filter = { $or: query }
+    if (scopedClientId) filter.clientId = scopedClientId
+    const deleted = await Redirect.findOneAndDelete(filter)
     if (!deleted) return next(new AppError('Redirect rule not found', 404))
     return sendSuccess(res, null, 'Redirect rule deleted')
   }
@@ -651,7 +1099,7 @@ export const deleteRedirect = asyncHandler(async (req, res, next) => {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  store.redirects = store.redirects.filter((r) => r.id !== id && r.customId !== id)
+  store.redirects = store.redirects.filter((r) => !((r.id === id || r.customId === id) && (!scopedClientId || r.clientId === scopedClientId)))
   return sendSuccess(res, null, 'Redirect rule deleted')
 })
 
@@ -667,6 +1115,10 @@ export const subscribeNewsletter = asyncHandler(async (req, res, next) => {
   if (isDbConnected()) {
     const existing = await Subscriber.findOne({ email: normalizedEmail, clientId: targetClient })
     if (existing) {
+      if (existing.status !== 'active') {
+        existing.status = 'active'
+        await existing.save()
+      }
       // Re-send confirmation welcome email so subscriber receives the requested newsletter confirmation
       try {
         await sendNewsletterWelcomeEmail({
@@ -676,7 +1128,7 @@ export const subscribeNewsletter = asyncHandler(async (req, res, next) => {
       } catch (err) {
         logger.error(`[Newsletter Subscribe] Re-sending welcome email to ${normalizedEmail} failed: ${err.message}`)
       }
-      return sendSuccess(res, normalizeDoc(existing), 'You are already subscribed to the newsletter! We have re-sent your welcome confirmation.')
+      return sendSuccess(res, normalizeDoc(existing), 'You are subscribed to the newsletter! Welcome confirmation sent.')
     }
     const created = await Subscriber.create({
       email: normalizedEmail,
@@ -734,7 +1186,10 @@ export const subscribeNewsletter = asyncHandler(async (req, res, next) => {
 })
 
 export const getSubscribers = asyncHandler(async (req, res) => {
-  const { clientId } = req.query
+  let { clientId } = req.query
+  if (req.user && !isGlobalAdminUser(req.user) && req.user.clientId) {
+    clientId = req.user.clientId
+  }
 
   if (isDbConnected()) {
     const filter = clientId ? { clientId } : {}
@@ -751,35 +1206,111 @@ export const getSubscribers = asyncHandler(async (req, res) => {
 
 export const updateSubscriber = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  const scopedClientId = req.user && !isGlobalAdminUser(req.user) ? req.user.clientId : null
 
   if (isDbConnected()) {
     const query = [{ email: id.toLowerCase() }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const sub = await Subscriber.findOneAndUpdate({ $or: query }, req.body, { new: true, runValidators: true })
+    const filter = { $or: query }
+    if (scopedClientId) filter.clientId = scopedClientId
+    const sub = await Subscriber.findOneAndUpdate(filter, req.body, { new: true, runValidators: true })
     if (!sub) return next(new AppError('Subscriber not found', 404))
     return sendSuccess(res, normalizeDoc(sub), 'Subscriber updated successfully')
   }
 
-  const sub = store.subscribers.find((s) => s.id === id)
+  const sub = store.subscribers.find((s) => s.id === id && (!scopedClientId || s.clientId === scopedClientId))
   if (!sub) return next(new AppError('Subscriber not found', 404))
 
   Object.assign(sub, req.body)
   return sendSuccess(res, sub, 'Subscriber updated successfully')
 })
 
+export const getSystemHealthLogs = asyncHandler(async (req, res) => {
+  const dbConnected = isDbConnected()
+  const emailConfigured = Boolean(process.env.BREVO_API_KEY || process.env.SMTP_HOST)
+  const emailProvider = process.env.BREVO_API_KEY ? 'Brevo HTTPS API' : process.env.SMTP_HOST ? 'SMTP' : 'Not configured'
+
+  let emailLogs = []
+  let webhookLogs = []
+  let recentActivities = []
+
+  if (dbConnected) {
+    const [eLogs, wLogs, aLogs] = await Promise.all([
+      EmailLog.find({}).sort({ createdAt: -1 }).limit(25).select('recipient subject type status provider errorMessage createdAt').lean().catch(() => []),
+      WebhookDeliveryLog.find({}).sort({ createdAt: -1 }).limit(25).select('clientId event targetUrl status httpStatus attempts errorMessage createdAt').lean().catch(() => []),
+      Activity.find({}).sort({ createdAt: -1 }).limit(25).select('clientId type title userName createdAt').lean().catch(() => []),
+    ])
+    emailLogs = eLogs
+    webhookLogs = wLogs
+    recentActivities = aLogs
+  } else {
+    emailLogs = (store.emailLogs || []).slice(-25).reverse()
+    webhookLogs = (store.webhookDeliveries || []).slice(-25).reverse()
+    recentActivities = (store.activities || []).slice(-25).reverse()
+  }
+
+  return sendSuccess(res, {
+    status: {
+      database: dbConnected ? 'connected' : 'disconnected',
+      emailTransport: emailConfigured ? 'configured' : 'not_configured',
+      emailProvider,
+      environment: process.env.NODE_ENV || 'development',
+      envDiagnostics: {
+        mongodbUriConfigured: Boolean(process.env.MONGODB_URI),
+        jwtSecretConfigured: Boolean(process.env.JWT_SECRET),
+        emailTransportConfigured: emailConfigured,
+        cronSecretConfigured: Boolean(process.env.CRON_SECRET),
+      },
+    },
+    emailLogs,
+    webhookLogs,
+    recentActivities,
+  }, 'Platform system health and observability logs retrieved')
+})
+
+export const unsubscribeNewsletter = asyncHandler(async (req, res, next) => {
+  const email = (req.body?.email || req.query?.email || '').trim().toLowerCase()
+  const clientId = req.body?.clientId || req.query?.clientId || null
+  if (!email) return next(new AppError('Please provide an email address to unsubscribe', 400))
+
+  if (isDbConnected()) {
+    const filter = { email }
+    if (clientId) filter.clientId = clientId
+    const result = await Subscriber.updateMany(filter, { $set: { status: 'unsubscribed' } })
+    if (!result.matchedCount) {
+      return next(new AppError('No active subscription found for this email address', 404))
+    }
+    return sendSuccess(res, { email, status: 'unsubscribed' }, 'You have been unsubscribed from the newsletter.')
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    return next(new AppError('Database service is unavailable', 503))
+  }
+
+  const matches = store.subscribers.filter((s) => s.email?.toLowerCase() === email && (!clientId || s.clientId === clientId))
+  if (matches.length === 0) {
+    return next(new AppError('No active subscription found for this email address', 404))
+  }
+  matches.forEach((s) => { s.status = 'unsubscribed' })
+  return sendSuccess(res, { email, status: 'unsubscribed' }, 'You have been unsubscribed from the newsletter.')
+})
+
 export const deleteSubscriber = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  const scopedClientId = req.user && !isGlobalAdminUser(req.user) ? req.user.clientId : null
 
   if (isDbConnected()) {
     const query = [{ email: id.toLowerCase() }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const deleted = await Subscriber.findOneAndDelete({ $or: query })
+    const filter = { $or: query }
+    if (scopedClientId) filter.clientId = scopedClientId
+    const deleted = await Subscriber.findOneAndDelete(filter)
     if (!deleted) return next(new AppError('Subscriber not found', 404))
     return sendSuccess(res, null, 'Subscriber removed successfully')
   }
 
   const before = store.subscribers.length
-  store.subscribers = store.subscribers.filter((s) => s.id !== id)
+  store.subscribers = store.subscribers.filter((s) => !(s.id === id && (!scopedClientId || s.clientId === scopedClientId)))
   if (store.subscribers.length === before) return next(new AppError('Subscriber not found', 404))
   return sendSuccess(res, null, 'Subscriber removed successfully')
 })

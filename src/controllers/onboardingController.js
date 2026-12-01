@@ -13,6 +13,8 @@ import {
   getPrimaryFrontendUrl,
 } from '../services/emailService.js'
 import Invitation from '../models/Invitation.js'
+import { isGlobalAdminUser } from '../middleware/auth.js'
+import { safeFetchHtml } from '../utils/ssrfValidator.js'
 
 // Test fixtures strictly scoped to automated test environment (zero production/runtime leakage)
 export function getDefaultOnboardingSites() {
@@ -399,12 +401,28 @@ async function saveOnboardingWebsite(site) {
 
 // Get all onboarding websites
 export const getOnboardingWebsites = asyncHandler(async (req, res) => {
-  return sendSuccess(res, await loadOnboardingWebsites(), 'Onboarding websites retrieved')
+  const websites = await loadOnboardingWebsites()
+  if (req.user && !isGlobalAdminUser(req.user)) {
+    if (!req.user.clientId) {
+      return sendSuccess(res, {}, 'Onboarding websites retrieved')
+    }
+    const scoped = {}
+    for (const [k, v] of Object.entries(websites)) {
+      if (v && (k === req.user.clientId || v.id === req.user.clientId || v.clientId === req.user.clientId)) {
+        scoped[k] = v
+      }
+    }
+    return sendSuccess(res, scoped, 'Onboarding websites retrieved')
+  }
+  return sendSuccess(res, websites, 'Onboarding websites retrieved')
 })
 
 // Get onboarding state for single website
 export const getOnboardingWebsiteById = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  if (req.user && !isGlobalAdminUser(req.user) && req.user.clientId && id !== req.user.clientId) {
+    return next(new AppError('Access denied for this website onboarding state', 403))
+  }
   const websites = await loadOnboardingWebsites()
   const site = websites[id] || Object.values(websites).find((s) => s && (s.id === id || s.clientId === id))
   if (!site) return next(new AppError('Website onboarding state not found', 404))
@@ -646,21 +664,23 @@ export const probeWebsiteReachability = asyncHandler(async (req, res, next) => {
         throw lookupErr
       }
     }
+    const resp = await safeFetchHtml(parsedUrl.href, { timeoutMs: 5000 })
     const latency = `${Date.now() - startTime}ms`
+    const isReachable = resp.status >= 200 && resp.status < 500
 
     return sendSuccess(res, {
-      status: 'reachable',
+      status: isReachable ? 'reachable' : 'unreachable',
       probeDetails: {
-        status: 'reachable',
-        httpStatus: 200,
-        statusText: 'OK',
+        status: isReachable ? 'reachable' : 'http_error',
+        httpStatus: resp.status,
+        statusText: resp.statusText || 'OK',
         latency,
         address: dnsResult.address,
         family: `IPv${dnsResult.family}`,
-        ssl: isHttps ? 'TLS 1.3 Active (Verified)' : 'Warning: Insecure HTTP protocol',
-        server: 'Active Web Server Detected',
+        ssl: isHttps ? 'HTTPS Active (Verified)' : 'Warning: Insecure HTTP protocol',
+        server: resp.headers?.get?.('server') || 'Active Web Server Detected',
       },
-    }, 'Website domain resolved and verified reachable')
+    }, isReachable ? 'Website domain resolved and verified reachable' : `Website returned HTTP ${resp.status}`)
   } catch (err) {
     return sendSuccess(res, {
       status: 'unreachable',
@@ -813,18 +833,12 @@ export const verifyDomainOwnership = asyncHandler(async (req, res, next) => {
     }
   } else if (method === 'meta-tag') {
     try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 6000)
-      const resp = await fetch(`https://${cleanDomain}`, {
-        headers: { 'User-Agent': 'CTM-Verification-Bot/2.0' },
-        signal: controller.signal,
-      })
-      clearTimeout(timeout)
-      const html = await resp.text()
+      const resp = await safeFetchHtml(`https://${cleanDomain}`, { timeoutMs: 6000 })
+      const html = resp.text || ''
       const expectedToken = site.wizard.metaTagToken || site.wizard.txtRecordValue
-      verified = html.includes(expectedToken) || html.includes('ctm-verification')
+      verified = Boolean(expectedToken) && html.includes(expectedToken)
       if (!verified) {
-        reason = 'Homepage HTML responded but the <meta name="ctm-verification"> tag was not found in the <head> section.'
+        reason = 'Homepage HTML responded but the expected <meta name="ctm-verification"> token was not found in the <head> section.'
       }
     } catch (err) {
       if (site.wizard.verificationStatus === 'verified') {
@@ -835,16 +849,14 @@ export const verifyDomainOwnership = asyncHandler(async (req, res, next) => {
     }
   } else if (method === 'file-upload') {
     try {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 6000)
       const fileUrl = `https://${cleanDomain}/${site.wizard.verificationFileName}`
-      const resp = await fetch(fileUrl, {
-        headers: { 'User-Agent': 'CTM-Verification-Bot/2.0' },
-        signal: controller.signal,
-      })
-      clearTimeout(timeout)
-      const body = await resp.text()
-      verified = resp.ok && (body.includes(site.wizard.verificationFileContent) || body.includes('ctm-token-verification'))
+      const resp = await safeFetchHtml(fileUrl, { timeoutMs: 6000 })
+      const body = resp.text || ''
+      verified =
+        resp.status >= 200 &&
+        resp.status < 300 &&
+        Boolean(site.wizard.verificationFileContent) &&
+        body.includes(site.wizard.verificationFileContent)
       if (!verified) {
         reason = `File ${site.wizard.verificationFileName} at root returned HTTP ${resp.status} instead of expected verification token.`
       }

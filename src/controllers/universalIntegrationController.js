@@ -3,6 +3,8 @@ import AppError from '../utils/AppError.js'
 import { sendSuccess } from '../utils/helpers.js'
 import Client from '../models/Client.js'
 import Post from '../models/Post.js'
+import Redirect from '../models/Redirect.js'
+import AnalyticsEvent from '../models/AnalyticsEvent.js'
 import WebhookDeliveryLog from '../models/WebhookDeliveryLog.js'
 import { isDbConnected } from '../config/db.js'
 import store from '../services/store.js'
@@ -391,18 +393,20 @@ export const getEmbedScript = asyncHandler(async (req, res) => {
       html += '<div><span style="background:' + primaryColor + '15;color:' + primaryColor + ';font-size:12px;font-weight:700;padding:3px 10px;border-radius:9999px;">' + post.category + '</span></div>';
     }
 
-    html += '<h1 style="margin:12px 0 16px 0;font-size:32px;font-weight:800;line-height:1.25;">' + post.title + '</h1>';
+    var esc = function(s) { return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); };
+    var cleanBody = function(h) { return String(h || '').replace(/<script\\b[^<]*(?:(?!<\\/script>)<[^<]*)*<\\/script>/gi,'').replace(/<iframe\\b[^<]*(?:(?!<\\/iframe>)<[^<]*)*<\\/iframe>/gi,'').replace(/\\son\\w+\\s*=\\s*(?:'[^']*'|"[^"]*"|[^\\s>]+)/gi,'').replace(/href\\s*=\\s*(?:['"]javascript:[^'"]*['"]|javascript:[^\\s>]+)/gi,'href="#"'); };
+    html += '<h1 style="margin:12px 0 16px 0;font-size:32px;font-weight:800;line-height:1.25;">' + esc(post.title) + '</h1>';
     html += '<div style="display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;margin-bottom:24px;font-size:13px;color:#6b7280;">';
-    html += '<span>By <strong>' + (post.author || 'Author') + '</strong></span>';
-    html += '<span>•</span><span>' + (post.date || 'Published recently') + '</span>';
-    if (post.readTime) html += '<span>•</span><span>' + post.readTime + '</span>';
+    html += '<span>By <strong>' + esc(post.author || 'Author') + '</strong></span>';
+    html += '<span>•</span><span>' + esc(post.date || 'Published recently') + '</span>';
+    if (post.readTime) html += '<span>•</span><span>' + esc(post.readTime) + '</span>';
     html += '</div>';
 
     if (post.featuredImage) {
-      html += '<img src="' + post.featuredImage + '" alt="' + post.title + '" style="width:100%;max-height:450px;object-fit:cover;border-radius:12px;margin-bottom:24px;" />';
+      html += '<img src="' + esc(post.featuredImage) + '" alt="' + esc(post.title) + '" style="width:100%;max-height:450px;object-fit:cover;border-radius:12px;margin-bottom:24px;" />';
     }
 
-    html += '<div style="font-size:16px;line-height:1.8;color:' + textColor + ';" class="deotech-post-body">' + (post.content || '') + '</div>';
+    html += '<div style="font-size:16px;line-height:1.8;color:' + textColor + ';" class="deotech-post-body">' + cleanBody(post.content || '') + '</div>';
 
     html += '<div style="margin-top:40px;padding-top:24px;border-top:1px solid #e5e7eb;">';
     html += '<a href="' + backUrl + '" id="deotech-back-link-bottom" style="display:inline-block;padding:10px 20px;background:' + primaryColor + ';color:#fff;text-decoration:none;border-radius:9999px;font-size:13px;font-weight:600;">← Back to Articles</a>';
@@ -565,6 +569,50 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
     return next(new AppError(`Client organization not found: ${clientId}`, 404))
   }
 
+  const resolvedClientId = client.customId || clientId
+  const rawBlogPath = (client.integrationSettings?.blogPath || client.blogPath || '/blog').replace(/\/+$/, '') || '/blog'
+
+  // Execute active Redirect rules for this tenant before rendering
+  if (isDbConnected()) {
+    const candidatePaths = slug
+      ? [`/${slug}`, `/blog/${slug}`, `${rawBlogPath}/${slug}`]
+      : [rawBlogPath, '/blog']
+    const matchedRedirect = await Redirect.findOne({
+      clientId: resolvedClientId,
+      status: 'active',
+      sourceUrl: { $in: candidatePaths },
+    }).lean()
+    if (matchedRedirect?.targetUrl) {
+      Redirect.updateOne({ _id: matchedRedirect._id }, { $inc: { hits: 1 } }).catch(() => {})
+      return res.redirect(Number(matchedRedirect.statusCode || 301), matchedRedirect.targetUrl)
+    }
+  }
+
+  // Record real first-party view & analytics event for SSR post render
+  if (activePost && isDbConnected()) {
+    const today = new Date().toISOString().split('T')[0]
+    const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown'
+    const ua = String(req.headers['user-agent'] || '')
+    const ref = String(req.headers['referer'] || req.headers['referrer'] || '').toLowerCase()
+    const visitorHash = crypto.createHash('sha256').update(`${ip}|${ua}|${today}`).digest('hex').slice(0, 16)
+    const device = /tablet|ipad/i.test(ua) ? 'Tablet' : /mobile|android|iphone/i.test(ua) ? 'Mobile' : 'Desktop'
+    let source = 'Direct'
+    if (ref) {
+      if (/google\.|bing\.|yahoo\.|duckduckgo\.|ecosia\./i.test(ref)) source = 'Organic Search'
+      else if (/instagram\.|facebook\.|fb\.com|twitter\.|x\.com|linkedin\.|t\.co|pinterest\./i.test(ref)) source = 'Social Media'
+      else source = 'Referral'
+    }
+    Post.updateOne({ _id: activePost._id }, { $inc: { views: 1 } }).catch(() => {})
+    AnalyticsEvent.create({
+      clientId: resolvedClientId,
+      postId: String(activePost.customId || activePost._id),
+      date: today,
+      visitorHash,
+      source,
+      device,
+    }).catch(() => {})
+  }
+
   const theme = client.theme || {}
   const siteName = client.websiteName || 'Publication'
   const primaryColor = theme.primaryColor || '#6b0d0d'
@@ -573,11 +621,33 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
   const fontFamily = theme.fontFamily || 'Inter, system-ui, sans-serif'
   const headingFont = theme.headingFont || 'Outfit, system-ui, sans-serif'
   const cardRadius = theme.cardRadius || '14px'
+  const headerBg = theme.headerBg || '#ffffff'
+  const headerTextColor = theme.headerTextColor || primaryColor
+
+  // Load client home-settings and layoutTemplate (with global template fallback)
+  const [homeSettings, globalTemplate] = await Promise.all([
+    getBlogSetupSetting('home-settings', resolvedClientId, {}).catch(() => ({})),
+    getBlogSetupSetting('template', 'global', {}).catch(() => ({})),
+  ])
+  const layoutTemplate = theme.layoutTemplate || globalTemplate || {}
+  const sectionsList = Array.isArray(layoutTemplate.sections) ? layoutTemplate.sections : []
+  const bannerSec = sectionsList.find((s) => s.id === 'headerBanner')?.config || {}
+  const latestSec = sectionsList.find((s) => s.id === 'latestPosts')?.config || {}
+  const singleCfg = layoutTemplate.singlePostConfig || {}
+
+  const heroTitle = homeSettings.heroHeadline || bannerSec.headline || `${siteName} Blog`
+  const heroSubtitle = homeSettings.heroSubtitle || bannerSec.subtitle || 'Insights, perspectives, and editorial analysis published by our team.'
+  const gridColumns = Math.min(4, Math.max(1, Number(homeSettings.columns || latestSec.columns || 3)))
+  const postsPerPage = Math.min(50, Math.max(1, Number(homeSettings.postsPerPage || latestSec.postsPerPage || 12)))
+  const showAuthor = homeSettings.showAuthor !== undefined ? Boolean(homeSettings.showAuthor) : (latestSec.showAuthor !== false && singleCfg.showAuthorBio !== false)
+  const showReadTime = homeSettings.showReadTime !== undefined ? Boolean(homeSettings.showReadTime) : (latestSec.showReadTime !== false && singleCfg.showReadTime !== false)
+  const showPublishDate = singleCfg.showPublishDate !== false
+  const showCategoryTag = singleCfg.showCategoryTag !== false
+  const visiblePosts = posts.slice(0, postsPerPage)
 
   const clientOrigin = client.websiteUrl ? client.websiteUrl.replace(/\/+$/, '') : ''
   
   // Normalize configured blog path safely with fallback to default /blog
-  const rawBlogPath = client.integrationSettings?.blogPath || client.blogPath || '/blog'
   const cleanBlogPath = normalizeBlogPath(rawBlogPath)
 
   const blogBaseUrl = `${clientOrigin}${cleanBlogPath}`
@@ -686,7 +756,8 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
       line-height: 1.6;
     }
     header {
-      background: #ffffff;
+      background: ${headerBg};
+      color: ${headerTextColor};
       border-bottom: 1px solid #e5e7eb;
       padding: 16px 24px;
     }
@@ -701,7 +772,7 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
       font-family: var(--font-heading);
       font-weight: 800;
       font-size: 20px;
-      color: var(--primary);
+      color: ${headerTextColor};
       text-decoration: none;
     }
     .container {
@@ -711,8 +782,11 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      grid-template-columns: repeat(${gridColumns}, minmax(0, 1fr));
       gap: 24px;
+    }
+    @media (max-width: 900px) {
+      .grid { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
     }
     .card {
       background: #ffffff;
@@ -831,40 +905,40 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
       activePost
         ? `<div class="article-wrap">
             <a href="${blogBaseUrl}" class="back-btn">← Back to Blog Home</a>
-            ${activePost.category ? `<div><span class="badge">${escapeHtml(activePost.category)}</span></div>` : ''}
+            ${showCategoryTag && activePost.category ? `<div><span class="badge">${escapeHtml(activePost.category)}</span></div>` : ''}
             <h1 class="article-title">${escapeHtml(activePost.title)}</h1>
             <div class="article-meta">
-              <span>By <strong>${escapeHtml(activePost.author || 'Editorial Team')}</strong></span>
-              <span>•</span>
-              <span>${escapeHtml(activePost.date || 'Recently published')}</span>
-              ${activePost.readTime ? `<span>•</span><span>${escapeHtml(activePost.readTime)}</span>` : ''}
+              ${showAuthor ? `<span>By <strong>${escapeHtml(activePost.author || 'Editorial Team')}</strong></span>` : ''}
+              ${showAuthor && showPublishDate ? `<span>•</span>` : ''}
+              ${showPublishDate ? `<span>${escapeHtml(activePost.date || 'Recently published')}</span>` : ''}
+              ${showReadTime && activePost.readTime ? `<span>•</span><span>${escapeHtml(activePost.readTime)}</span>` : ''}
             </div>
-            ${activePost.featuredImage ? `<img src="${activePost.featuredImage}" alt="${escapeHtml(activePost.title)}" class="article-img" />` : ''}
-            <div class="article-content">${activePost.content || ''}</div>
+            ${activePost.featuredImage ? `<img src="${escapeHtml(activePost.featuredImage)}" alt="${escapeHtml(activePost.title)}" class="article-img" />` : ''}
+            <div class="article-content">${String(activePost.content || '').replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '').replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '').replace(/\son\w+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s>]+)/gi, '').replace(/href\s*=\s*(?:['"]javascript:[^'"]*['"]|javascript:[^\s>]+)/gi, 'href="#"')}</div>
           </div>`
         : `<div style="text-align:center;margin-bottom:40px;">
-            <h1 style="font-family:var(--font-heading);font-size:36px;font-weight:800;margin:0 0 10px 0;">${escapeHtml(siteName)} Blog</h1>
-            <p style="color:#6b7280;font-size:15px;max-width:600px;margin:0 auto;">Insights, perspectives, and editorial analysis published by our team.</p>
+            <h1 style="font-family:var(--font-heading);font-size:36px;font-weight:800;margin:0 0 10px 0;">${escapeHtml(heroTitle)}</h1>
+            <p style="color:#6b7280;font-size:15px;max-width:600px;margin:0 auto;">${escapeHtml(heroSubtitle)}</p>
           </div>
           ${
-            posts.length === 0
+            visiblePosts.length === 0
               ? `<div style="text-align:center;padding:80px 20px;background:#ffffff;border:1px solid #e5e7eb;border-radius:${cardRadius};">
                   <h3 style="margin:0 0 8px 0;font-weight:700;">No articles published yet</h3>
                   <p style="color:#9ca3af;font-size:14px;margin:0;">Articles will appear here once published from the CMS.</p>
                 </div>`
               : `<div class="grid">
-                  ${posts
+                  ${visiblePosts
                     .map(
                       (p) => `
                     <article class="card">
                       ${p.featuredImage ? `<img src="${p.featuredImage}" alt="${escapeHtml(p.title)}" />` : `<div style="height:190px;background:${primaryColor}15;display:flex;align-items:center;justify-content:center;font-size:32px;">📰</div>`}
                       <div class="card-body">
-                        ${p.category ? `<span class="badge">${escapeHtml(p.category)}</span>` : ''}
+                        ${showCategoryTag && p.category ? `<span class="badge">${escapeHtml(p.category)}</span>` : ''}
                         <h3 class="card-title"><a href="${blogBaseUrl}/${p.slug || p.id}">${escapeHtml(p.title)}</a></h3>
                         <p class="card-excerpt">${escapeHtml(p.excerpt || '')}</p>
                         <div class="card-footer">
-                          <span>${escapeHtml(p.author || 'Editorial Team')}</span>
-                          <span>${escapeHtml(p.date || 'Recently')}</span>
+                          <span>${showAuthor ? escapeHtml(p.author || 'Editorial Team') : ''}</span>
+                          <span>${showPublishDate ? escapeHtml(p.date || 'Recently') : ''}</span>
                         </div>
                       </div>
                     </article>
@@ -875,6 +949,21 @@ export const renderEdgeSSRBlog = asyncHandler(async (req, res, next) => {
           }`
     }
   </main>
+  ${activePost ? `<script>
+    (function(){
+      var start=Date.now(),sent=false;
+      function send(){
+        if(sent) return;
+        var secs=Math.round((Date.now()-start)/1000);
+        if(secs<2) return;
+        sent=true;
+        var body=JSON.stringify({clientId:${JSON.stringify(resolvedClientId)},postId:${JSON.stringify(String(activePost.customId || activePost._id))},durationSeconds:secs});
+        if(navigator.sendBeacon){navigator.sendBeacon('/api/v1/analytics/ping',new Blob([body],{type:'application/json'}));}
+      }
+      document.addEventListener('visibilitychange',function(){if(document.visibilityState==='hidden')send();});
+      window.addEventListener('pagehide',send);
+    })();
+  </script>` : ''}
 </body>
 </html>`
 

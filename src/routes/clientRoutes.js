@@ -32,8 +32,8 @@ import { themeSchemas } from '../middleware/validationSchemas.js'
 
 const router = Router()
 
-router.get('/', validate(clientSchemas.query, 'query'), optionalAuth, getClients)
-router.get('/:id', optionalAuth, getClientById)
+router.get('/', validate(clientSchemas.query, 'query'), verifyToken, getClients)
+router.get('/:id', verifyToken, getClientById)
 router.post('/', verifyToken, requireOnboardingAccess, validate(clientSchemas.create), createClient)
 router.put('/:id', verifyToken, requireOnboardingAccess, validate(clientSchemas.update), updateClient)
 router.delete('/:id', verifyToken, requireOnboardingAccess, deleteClient)

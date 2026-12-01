@@ -7,6 +7,7 @@ import Post from '../models/Post.js'
 import { isDbConnected } from '../config/db.js'
 import { getBlogSetupSetting, saveBlogSetupSetting } from '../services/blogSetupSettings.js'
 import { isGlobalAdminUser } from '../middleware/auth.js'
+import { dispatchIntegrationAlerts } from '../services/alertService.js'
 import mongoose from 'mongoose'
 
 function normalizeComment(comment) {
@@ -45,14 +46,26 @@ export const getComments = asyncHandler(async (req, res, next) => {
     const filter = {}
     if (clientId && clientId !== 'all') filter.clientId = clientId
     if (postId) filter.$or = [{ postId }, { postTitle: postId }]
-    if (status && status !== 'all') filter.status = status
+    if (!user) {
+      filter.status = 'approved'
+    } else if (status && status !== 'all') {
+      filter.status = status
+    }
     const currentPage = Math.max(1, parseInt(page, 10) || 1)
     const pageLimit = Math.max(1, parseInt(limit, 10) || 50)
     const [records, total] = await Promise.all([
       Comment.find(filter).sort({ createdAt: -1 }).skip((currentPage - 1) * pageLimit).limit(pageLimit),
       Comment.countDocuments(filter),
     ])
-    return sendSuccess(res, records.map(normalizeComment), 'Comments retrieved successfully', 200, {
+    const data = records.map((rec) => {
+      const norm = normalizeComment(rec)
+      if (!user) {
+        delete norm.authorEmail
+        delete norm.email
+      }
+      return norm
+    })
+    return sendSuccess(res, data, 'Comments retrieved successfully', 200, {
       total,
       page: currentPage,
       limit: pageLimit,
@@ -129,6 +142,35 @@ export const addComment = asyncHandler(async (req, res, next) => {
   const effectiveClientId = clientId || targetPost?.clientId || req.user?.clientId || null
   const postAuthorEmail = targetPost?.authorEmail || targetPost?.authorId?.email || ''
 
+  const commentSettings = await getBlogSetupSetting('comment-settings', effectiveClientId || 'global', {
+    commentsEnabled: true,
+    moderationPolicy: 'all_require_approval',
+    autoFlagLinks: true,
+    blockedWords: [],
+    blockedWordAction: 'hold',
+  })
+
+  if (commentSettings.commentsEnabled === false) {
+    return next(new AppError('Comments are disabled for this publication.', 403))
+  }
+
+  let initialStatus = 'approved'
+  if (commentSettings.moderationPolicy === 'all_require_approval') {
+    initialStatus = 'pending'
+  } else if (commentSettings.autoFlagLinks && /https?:\/\//i.test(finalContent)) {
+    initialStatus = 'pending'
+  }
+
+  const blockedList = Array.isArray(commentSettings.blockedWords) ? commentSettings.blockedWords : []
+  const lowerContent = finalContent.toLowerCase()
+  const hasBlockedWord = blockedList.some((w) => w && lowerContent.includes(String(w).toLowerCase()))
+  if (hasBlockedWord) {
+    if (commentSettings.blockedWordAction === 'reject') {
+      return next(new AppError('Your comment contains restricted terms and cannot be posted.', 400))
+    }
+    initialStatus = 'pending'
+  }
+
   const commentData = {
     id: `com-${Date.now()}`,
     customId: `com-${Date.now()}`,
@@ -141,7 +183,7 @@ export const addComment = asyncHandler(async (req, res, next) => {
     email: finalEmail,
     content: finalContent,
     snippet: finalContent,
-    status: 'approved',
+    status: initialStatus,
     likes: 0,
     replies: [],
     clientId: effectiveClientId,
@@ -157,6 +199,12 @@ export const addComment = asyncHandler(async (req, res, next) => {
     newComment = { ...commentData, date: 'Just now', createdAt: new Date().toISOString() }
     store.comments.unshift(newComment)
   }
+
+  dispatchIntegrationAlerts(effectiveClientId, 'new_comment', {
+    title: `New comment on "${targetPost?.title || finalTitle}"`,
+    summary: finalContent.slice(0, 140),
+    actor: finalName,
+  })
 
   // Notify author if genuine email is known
   if (postAuthorEmail) {

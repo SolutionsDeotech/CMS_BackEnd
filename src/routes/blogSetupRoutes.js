@@ -29,6 +29,7 @@ import {
   getIntegrations,
   updateIntegration,
   testIntegrationConnection,
+  disconnectIntegration,
   getWriters,
   createWriter,
   updateWriter,
@@ -93,6 +94,7 @@ router.put('/settings/comments', verifyToken, requireClientAdminOrHigher, valida
 router.get('/settings/integrations', optionalAuth, getIntegrations)
 router.put('/settings/integrations/:serviceKey', verifyToken, requireOwnerAdminOrAdmin, validate(blogSetupSchemas.integrationSettings), updateIntegration)
 router.post('/settings/integrations/:serviceKey/test', verifyToken, requireOwnerAdminOrAdmin, validate(themeSchemas.empty), testIntegrationConnection)
+router.post('/settings/integrations/:serviceKey/disconnect', verifyToken, requireOwnerAdminOrAdmin, validate(themeSchemas.empty), disconnectIntegration)
 router.post('/settings/integrations/instagram/publish', verifyToken, requireClientAdminOrHigher, publishInstagramPost)
 
 // --- 6. Writers Management & Author Profiles (Owner Admin, Client Admin, or Global Admin) ---

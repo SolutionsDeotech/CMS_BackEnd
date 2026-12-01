@@ -283,7 +283,7 @@ export const createSubscriber = async (req, res, next) => {
       billingCycle: cycle,
       currency: curr,
       amount,
-      status: 'active',
+      status: req.user ? 'active' : 'trialing',
       country: country || (curr === 'INR' ? 'India' : 'United States'),
       state: state || (curr === 'INR' ? 'Maharashtra' : 'California'),
       city: city || '',

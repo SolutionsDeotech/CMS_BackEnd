@@ -166,7 +166,15 @@ export const requireAdmin = (req, res, next) => {
     return next(new AppError('Authentication required. Please sign in.', 401))
   }
   const role = req.user.role || req.user.userType
-  const isPrimary = Boolean(req.user.isPrimaryAdmin) || ['Admin', 'Super Admin', 'SuperAdmin'].includes(role) || ['Admin', 'Super Admin', 'SuperAdmin'].includes(req.user.userType)
+  const isSuperRole =
+    ['Super Admin', 'SuperAdmin'].includes(role) ||
+    ['Super Admin', 'SuperAdmin'].includes(req.user.userType)
+  const isTenantScopedRole = ['OwnerAdmin', 'Client Admin', 'Content Writer', 'Editor', 'Author'].includes(req.user.role)
+  const isUnscopedAdmin =
+    !req.user.clientId &&
+    !isTenantScopedRole &&
+    (role === 'Admin' || req.user.userType === 'Admin')
+  const isPrimary = Boolean(req.user.isPrimaryAdmin) || isSuperRole || isUnscopedAdmin
 
   if (!isPrimary) {
     return next(
@@ -211,13 +219,12 @@ export const requireOnboardingAccess = (req, res, next) => {
  */
 export const isGlobalAdminUser = (user) => {
   if (!user) return false
-  return Boolean(
-    user.isPrimaryAdmin ||
-    ['Admin', 'Super Admin', 'SuperAdmin', 'OwnerAdmin', 'Client Admin'].includes(user.role) ||
-    ['Admin', 'Super Admin', 'SuperAdmin', 'Client Admin'].includes(user.userType) ||
-    user.isImpersonated ||
-    (!user.clientId && (user.role === 'Admin' || user.userType === 'Admin'))
-  )
+  if (user.isPrimaryAdmin) return true
+  const role = user.role || user.userType
+  if (['Super Admin', 'SuperAdmin'].includes(role) || ['Super Admin', 'SuperAdmin'].includes(user.userType)) {
+    return true
+  }
+  return Boolean(!user.clientId && (user.role === 'Admin' || user.userType === 'Admin'))
 }
 
 export const requireOwnerAdminOrAdmin = (req, res, next) => {
@@ -312,9 +319,15 @@ export const requirePermission = (moduleName, action = 'view') => {
       return next()
     }
 
+    const MODULE_ALIASES = {
+      posts: 'blogPosts',
+      media: 'mediaLibrary',
+    }
+    const aliasName = MODULE_ALIASES[moduleName] || moduleName
+
     // 1. Check user-level permissions override first
     const userPerms = req.user.permissions || {}
-    const modulePerms = userPerms[moduleName] || userPerms[moduleName === 'posts' ? 'blogPosts' : moduleName]
+    const modulePerms = userPerms[moduleName] || userPerms[aliasName]
     if (Array.isArray(modulePerms)) {
       if (
         modulePerms.includes(action) ||
@@ -346,7 +359,7 @@ export const requirePermission = (moduleName, action = 'view') => {
     if (roleDoc && roleDoc.permissions) {
       const perms =
         roleDoc.permissions[moduleName] ||
-        roleDoc.permissions[moduleName === 'posts' ? 'blogPosts' : moduleName] ||
+        roleDoc.permissions[aliasName] ||
         []
       if (
         perms.includes(action) ||

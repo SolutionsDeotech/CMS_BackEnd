@@ -27,6 +27,23 @@ const postSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    metaTitle: {
+      type: String,
+      trim: true,
+      maxlength: [160, 'Meta title cannot exceed 160 characters'],
+      default: '',
+    },
+    metaDescription: {
+      type: String,
+      trim: true,
+      maxlength: [320, 'Meta description cannot exceed 320 characters'],
+      default: '',
+    },
+    canonicalUrl: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     content: {
       type: String,
       required: [true, 'Please provide content for the post'],

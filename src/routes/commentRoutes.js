@@ -26,7 +26,7 @@ router.post('/', optionalAuth, validate(commentSchemas.create), addComment)
 router.patch('/:id/like', toggleLikeComment)
 
 // Management / moderation routes
-router.post('/:id/reply', verifyToken, requirePermission('comments', 'create'), validate(commentSchemas.reply), replyToComment)
+router.post('/:id/reply', verifyToken, requirePermission('comments', 'approve'), validate(commentSchemas.reply), replyToComment)
 router.patch('/:id/status', verifyToken, requirePermission('comments', 'approve'), validate(commentSchemas.status), updateCommentStatus)
 router.put('/:id', verifyToken, requirePermission('comments', 'edit'), validate(commentSchemas.update), updateComment)
 router.delete('/:id', verifyToken, requirePermission('comments', 'delete'), deleteComment)

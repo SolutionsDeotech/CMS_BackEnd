@@ -74,6 +74,12 @@ const subscriptionPlanSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    limits: {
+      maxWebsites: { type: Number, default: 1 },
+      maxWriters: { type: Number, default: 5 },
+      maxPosts: { type: Number, default: 500 },
+      storageLimitMB: { type: Number, default: 1024 },
+    },
   },
   {
     timestamps: true,
