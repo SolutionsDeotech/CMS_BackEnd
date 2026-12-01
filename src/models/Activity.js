@@ -28,6 +28,30 @@ const activitySchema = new mongoose.Schema(
       type: String,
       default: 'Admin',
     },
+    action: {
+      type: String,
+      default: '',
+    },
+    actionLabel: {
+      type: String,
+      default: '',
+    },
+    user: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    affectedItem: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    details: {
+      type: String,
+      default: '',
+    },
+    isoDate: {
+      type: String,
+      default: '',
+    },
     timestamp: {
       type: String,
       default: 'Just now',

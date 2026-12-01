@@ -27,6 +27,7 @@ export const verifyInvitationToken = asyncHandler(async (req, res, next) => {
 
   let invitation = null
 
+  let onboardingClientMongoId = null
   if (isDbConnected()) {
     invitation = await Invitation.findOne({ token })
     if (!invitation) {
@@ -35,6 +36,7 @@ export const verifyInvitationToken = asyncHandler(async (req, res, next) => {
         if (client) {
           const inv = (client.onboarding?.invitations || []).find((i) => i.token === token)
           if (inv) {
+            onboardingClientMongoId = client._id
             invitation = {
               ...inv,
               clientId: client.customId || String(client._id),
@@ -62,7 +64,16 @@ export const verifyInvitationToken = asyncHandler(async (req, res, next) => {
 
   if (new Date(invitation.expiresAt) < new Date()) {
     invitation.status = 'expired'
-    if (isDbConnected()) await invitation.save()
+    if (isDbConnected()) {
+      if (typeof invitation.save === 'function') {
+        await invitation.save()
+      } else if (onboardingClientMongoId) {
+        await Client.updateOne(
+          { _id: onboardingClientMongoId, 'onboarding.invitations.token': token },
+          { $set: { 'onboarding.invitations.$.status': 'expired' } }
+        )
+      }
+    }
     return next(new AppError('This invitation link has expired. Please request a new invitation.', 410))
   }
 
@@ -110,6 +121,7 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
 
   let invitation = null
 
+  let onboardingClientMongoId = null
   if (isDbConnected()) {
     invitation = await Invitation.findOne({ token })
     if (!invitation) {
@@ -118,6 +130,7 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
         if (client) {
           const inv = (client.onboarding?.invitations || []).find((i) => i.token === token)
           if (inv) {
+            onboardingClientMongoId = client._id
             invitation = {
               ...inv,
               clientId: client.customId || String(client._id),
@@ -145,7 +158,14 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
 
   if (new Date(invitation.expiresAt) < new Date()) {
     invitation.status = 'expired'
-    if (typeof invitation.save === 'function') await invitation.save()
+    if (typeof invitation.save === 'function') {
+      await invitation.save()
+    } else if (isDbConnected() && onboardingClientMongoId) {
+      await Client.updateOne(
+        { _id: onboardingClientMongoId, 'onboarding.invitations.token': token },
+        { $set: { 'onboarding.invitations.$.status': 'expired' } }
+      )
+    }
     return next(new AppError('This invitation link has expired.', 410))
   }
 
@@ -184,7 +204,19 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
 
     invitation.status = 'accepted'
     invitation.acceptedAt = new Date()
-    if (typeof invitation.save === 'function') await invitation.save()
+    if (typeof invitation.save === 'function') {
+      await invitation.save()
+    } else if (onboardingClientMongoId) {
+      await Client.updateOne(
+        { _id: onboardingClientMongoId, 'onboarding.invitations.token': token },
+        {
+          $set: {
+            'onboarding.invitations.$.status': 'accepted',
+            'onboarding.invitations.$.acceptedAt': new Date(),
+          },
+        }
+      )
+    }
   } else {
     user = (store.users || []).find((u) => u.email?.toLowerCase() === invitation.email.toLowerCase())
     const hashedPassword = await bcrypt.hash(password, 10)

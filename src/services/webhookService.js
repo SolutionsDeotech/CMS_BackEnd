@@ -3,6 +3,7 @@ import Client from '../models/Client.js'
 import WebhookDeliveryLog from '../models/WebhookDeliveryLog.js'
 import { isDbConnected } from '../config/db.js'
 import store from './store.js'
+import { validateUrlForSSRF } from '../utils/ssrfValidator.js'
 
 export const DEFAULT_MAX_ATTEMPTS = 5
 export const DEFAULT_LEASE_DURATION_MS = 30000 // 30 seconds
@@ -288,6 +289,11 @@ export async function executeDeliveryAttempt(delivery, secret, workerId = 'worke
   }
 
   try {
+    const ssrfCheck = await validateUrlForSSRF(delivery.targetUrl)
+    if (!ssrfCheck.valid) {
+      throw new Error(`SSRF blocked: ${ssrfCheck.error || 'Target URL resolves to a restricted network'}`)
+    }
+
     const response = await fetch(delivery.targetUrl, {
       method: 'POST',
       headers: {

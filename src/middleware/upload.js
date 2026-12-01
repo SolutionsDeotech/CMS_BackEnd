@@ -39,7 +39,7 @@ const storage = multer.diskStorage({
 
 const fileFilter = (req, file, cb) => {
   const allowedExts = [
-    '.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg',
+    '.jpg', '.jpeg', '.png', '.webp', '.gif',
     '.mp4', '.mov', '.avi', '.mkv',
     '.pdf', '.doc', '.docx', '.ppt', '.pptx', '.txt',
   ]

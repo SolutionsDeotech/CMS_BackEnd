@@ -35,6 +35,10 @@ const mediaSchema = new mongoose.Schema(
       type: String,
       default: '',
     },
+    compressionStatus: {
+      type: String,
+      default: '',
+    },
     size: {
       type: Number,
       default: 0,

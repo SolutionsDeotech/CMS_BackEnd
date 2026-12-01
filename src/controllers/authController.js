@@ -378,17 +378,23 @@ export const verifyOtp = asyncHandler(async (req, res, next) => {
     return next(new AppError('Please provide email and OTP', 400))
   }
 
-  const cached = otpCache.get(email.toLowerCase())
+  const emailKey = email.toLowerCase()
+  const cached = otpCache.get(emailKey)
   if (!cached) {
     return next(new AppError('No OTP request found for this email', 400))
   }
 
   if (Date.now() > cached.expiresAt) {
-    otpCache.delete(email.toLowerCase())
+    otpCache.delete(emailKey)
     return next(new AppError('OTP has expired. Please request a new one.', 400))
   }
 
   if (cached.otp !== String(otp).trim()) {
+    cached.attempts = (cached.attempts || 0) + 1
+    if (cached.attempts >= 5) {
+      otpCache.delete(emailKey)
+      return next(new AppError('Too many invalid OTP attempts. Please request a new OTP.', 429))
+    }
     return next(new AppError('Invalid OTP code. Please try again.', 400))
   }
 
@@ -398,12 +404,25 @@ export const verifyOtp = asyncHandler(async (req, res, next) => {
 export const resetPassword = asyncHandler(async (req, res, next) => {
   const { email, otp, newPassword, password } = req.body
   const finalPassword = newPassword || password
-  if (!email || !finalPassword) {
-    return next(new AppError('Please provide email and new password', 400))
+  if (!email || !finalPassword || !otp) {
+    return next(new AppError('Please provide email, OTP, and new password', 400))
   }
 
-  const cached = otpCache.get(email.toLowerCase())
-  if (cached && cached.otp !== String(otp).trim()) {
+  const emailKey = email.toLowerCase()
+  const cached = otpCache.get(emailKey)
+  if (!cached) {
+    return next(new AppError('No active OTP verification found. Please request a new OTP.', 400))
+  }
+  if (Date.now() > cached.expiresAt) {
+    otpCache.delete(emailKey)
+    return next(new AppError('OTP has expired. Please request a new one.', 400))
+  }
+  if (cached.otp !== String(otp).trim()) {
+    cached.attempts = (cached.attempts || 0) + 1
+    if (cached.attempts >= 5) {
+      otpCache.delete(emailKey)
+      return next(new AppError('Too many invalid OTP attempts. Please request a new OTP.', 429))
+    }
     return next(new AppError('Invalid verification OTP code', 400))
   }
 
@@ -737,17 +756,7 @@ export const magicLogin = asyncHandler(async (req, res, next) => {
   }
 
   if (!clientAdminUser) {
-    // If client admin user still not found, construct a safe tenant admin session
-    clientAdminUser = {
-      _id: `usr-tenant-${Date.now()}`,
-      id: `usr-tenant-${Date.now()}`,
-      name: client?.clientAdmin?.name || `${client?.websiteName || 'Tenant'} Admin`,
-      email: client?.clientAdmin?.email || 'admin@client.com',
-      role: 'OwnerAdmin',
-      userType: 'Admin',
-      clientId,
-      isPrimaryAdmin: false,
-    }
+    return next(new AppError('Client tenant or admin account not found for magic login.', 404))
   }
 
   // Issue valid JWT session token

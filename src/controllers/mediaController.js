@@ -1,3 +1,7 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import sharp from 'sharp'
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import { sendSuccess, formatPostDate } from '../utils/helpers.js'
@@ -5,6 +9,20 @@ import store from '../services/store.js'
 import Media from '../models/Media.js'
 import { isDbConnected } from '../config/db.js'
 import { isGlobalAdminUser } from '../middleware/auth.js'
+
+const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+const uploadsRoot = path.resolve(backendRoot, 'uploads')
+
+async function unlinkLocalUpload(url) {
+  if (!url || typeof url !== 'string') return
+  const uploadIdx = url.indexOf('/uploads/')
+  if (uploadIdx === -1) return
+  const relFile = url.slice(uploadIdx + '/uploads/'.length).split('?')[0].split('#')[0]
+  if (!relFile) return
+  const resolved = path.resolve(uploadsRoot, relFile)
+  if (!resolved.startsWith(uploadsRoot + path.sep)) return
+  await fs.unlink(resolved).catch(() => {})
+}
 
 export function resolveMediaUrl(url, req) {
   if (!url || typeof url !== 'string') return url
@@ -57,7 +75,10 @@ export const getMedia = asyncHandler(async (req, res, next) => {
 
   const isGlobalAdmin = isGlobalAdminUser(user)
   if (user && !isGlobalAdmin) {
-    clientId = user.clientId || clientId || null
+    if (!user.clientId) {
+      return sendSuccess(res, [], 'Media items retrieved successfully')
+    }
+    clientId = user.clientId
   }
 
   if (isDbConnected()) {
@@ -156,6 +177,7 @@ export const deleteMedia = asyncHandler(async (req, res, next) => {
     }
 
     await Media.findByIdAndDelete(existing._id)
+    await unlinkLocalUpload(existing.url)
     return sendSuccess(res, null, 'Media item deleted successfully')
   }
 
@@ -196,8 +218,10 @@ export const batchDeleteMedia = asyncHandler(async (req, res, next) => {
     if (!isGlobalAdmin && user?.clientId) {
       filter.clientId = user.clientId
     }
+    const itemsToDelete = await Media.find(filter).select('url').lean()
     await Media.deleteMany(filter)
-    return sendSuccess(res, { deletedCount: keys.length }, 'Media items deleted successfully')
+    await Promise.all(itemsToDelete.map((it) => unlinkLocalUpload(it.url)))
+    return sendSuccess(res, { deletedCount: itemsToDelete.length }, 'Media items deleted successfully')
   }
 
   if (process.env.NODE_ENV === 'production') {
@@ -241,7 +265,11 @@ export const renameMedia = asyncHandler(async (req, res, next) => {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  const item = store.media.find((media) => String(media.id) === String(id) || media.key === id)
+  const item = store.media.find(
+    (media) =>
+      (String(media.id) === String(id) || media.key === id) &&
+      (isGlobalAdminUser(req.user) || !req.user?.clientId || media.clientId === req.user.clientId)
+  )
   if (!item) return next(new AppError('Media item not found', 404))
 
   item.name = name.trim()
@@ -251,27 +279,58 @@ export const renameMedia = asyncHandler(async (req, res, next) => {
 
 export const compressMedia = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  const scopedClientId = req.user && !isGlobalAdminUser(req.user) ? req.user.clientId : null
 
-  if (isDbConnected()) {
-    const query = [{ key: id }, { customId: Number(id) || -1 }]
-    if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const item = await Media.findOneAndUpdate(
-      { $or: query },
-      { compressionStatus: 'WebP Compressed (-64%)', optimizedAt: new Date().toISOString() },
-      { new: true }
-    )
-    if (!item) return next(new AppError('Media item not found', 404))
-    return sendSuccess(res, normalizeMedia(item, req), 'Media optimization completed successfully')
-  }
-
-  if (process.env.NODE_ENV === 'production') {
+  if (!isDbConnected()) {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  const item = store.media.find((media) => String(media.id) === String(id) || media.key === id)
-  if (!item) return next(new AppError('Media item not found', 404))
+  const query = [{ key: id }, { customId: Number(id) || -1 }]
+  if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
+  const filter = { $or: query }
+  if (scopedClientId) filter.clientId = scopedClientId
 
-  item.compressionStatus = 'WebP Compressed (-64%)'
-  item.optimizedAt = new Date().toISOString()
-  return sendSuccess(res, normalizeMedia(item, req), 'Media optimization completed successfully')
+  const item = await Media.findOne(filter)
+  if (!item) return next(new AppError('Media item not found', 404))
+  if (item.category !== 'images') {
+    return next(new AppError('Only image assets can be compressed to WebP.', 400))
+  }
+
+  const uploadIdx = String(item.url || '').indexOf('/uploads/')
+  if (uploadIdx === -1) {
+    return next(new AppError('Only locally uploaded files in /uploads can be compressed on the server.', 400))
+  }
+
+  const relUploadPath = String(item.url).substring(uploadIdx).replace(/^\/+/, '')
+  const sourcePath = path.resolve(backendRoot, relUploadPath)
+  const uploadsRoot = path.resolve(backendRoot, 'uploads')
+  if (!sourcePath.startsWith(uploadsRoot)) {
+    return next(new AppError('Invalid media file path.', 400))
+  }
+
+  const origStats = await fs.stat(sourcePath).catch(() => null)
+  if (!origStats) {
+    return next(new AppError('Source media file not found on disk.', 404))
+  }
+
+  const parsed = path.parse(sourcePath)
+  const webpFilename = `${parsed.name}.webp`
+  const destPath = path.join(parsed.dir, webpFilename)
+  await sharp(sourcePath).webp({ quality: 80 }).toFile(destPath)
+  const newStats = await fs.stat(destPath)
+  if (destPath !== sourcePath) {
+    await fs.unlink(sourcePath).catch(() => {})
+  }
+
+  const savingsPct = origStats.size > 0 ? Math.max(0, Math.round((1 - newStats.size / origStats.size) * 100)) : 0
+  const newRelUrl = `/${path.relative(backendRoot, destPath).replace(/\\/g, '/')}`
+
+  item.url = newRelUrl
+  item.thumb = newRelUrl
+  item.size = newStats.size
+  item.mimeType = 'image/webp'
+  item.compressionStatus = `WebP Compressed (-${savingsPct}%)`
+  await item.save()
+
+  return sendSuccess(res, normalizeMedia(item, req), `Image compressed to WebP (-${savingsPct}%)`)
 })

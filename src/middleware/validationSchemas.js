@@ -49,7 +49,7 @@ export const postSchemas = {
     q: text(200),
     category: text(120),
     tag: text(80),
-    status: Joi.string().valid(...Object.values(POST_STATUS), 'all'),
+    status: Joi.string().valid(...Object.values(POST_STATUS), 'all', 'pending', 'trash'),
     author: text(100),
     featured: Joi.string().valid('true', 'false'),
     clientId: clientScope,
@@ -365,7 +365,13 @@ export const blogSetupSchemas = {
   }).min(1),
   commentSettings: Joi.object({
     commentsEnabled: Joi.boolean(),
-    moderationPolicy: Joi.string().valid('all_require_approval', 'first_time_approval', 'no_approval_required'),
+    moderationPolicy: Joi.string().valid(
+      'all_require_approval',
+      'first_time_approval',
+      'no_approval_required',
+      'no_moderation',
+      'require_approval'
+    ),
     autoFlagLinks: Joi.boolean(),
     spamFilterEnabled: Joi.boolean(),
     minAccountAgeDays: Joi.number().integer().min(0).max(3650),

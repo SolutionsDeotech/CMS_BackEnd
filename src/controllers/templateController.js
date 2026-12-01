@@ -1,6 +1,9 @@
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import { sendSuccess } from '../utils/helpers.js'
+import Client from '../models/Client.js'
+import { isDbConnected } from '../config/db.js'
+import store from '../services/store.js'
 import { getBlogSetupSetting, saveBlogSetupSetting } from '../services/blogSetupSettings.js'
 
 // Initial seed configurations for template builder
@@ -136,6 +139,28 @@ export const updateTemplate = asyncHandler(async (req, res) => {
   return sendSuccess(res, template, 'Template updated successfully')
 })
 
+async function syncTemplateToClients(template) {
+  const layoutTemplate = {
+    version: template.version || 'v1.0',
+    sections: template.sections || [],
+    categoryConfig: template.categoryConfig || {},
+    singlePostConfig: template.singlePostConfig || {},
+    syncedAt: new Date().toISOString(),
+  }
+  if (isDbConnected()) {
+    await Client.updateMany(
+      { status: { $ne: 'inactive' } },
+      { $set: { 'theme.templateVersion': layoutTemplate.version, 'theme.layoutTemplate': layoutTemplate } }
+    ).catch(() => {})
+  } else if (Array.isArray(store.clients)) {
+    for (const c of store.clients) {
+      if (c.status !== 'inactive') {
+        c.theme = { ...(c.theme || {}), templateVersion: layoutTemplate.version, layoutTemplate }
+      }
+    }
+  }
+}
+
 // Publish new template version
 export const publishTemplate = asyncHandler(async (req, res, next) => {
   const { version, notes } = req.body
@@ -156,8 +181,9 @@ export const publishTemplate = asyncHandler(async (req, res, next) => {
   await saveBlogSetupSetting('template', 'global', template)
   const versions = await getBlogSetupSetting('template-versions', 'global', [])
   await saveBlogSetupSetting('template-versions', 'global', [newVer, ...versions.filter((item) => item.version !== version)])
+  await syncTemplateToClients(template)
 
-  return sendSuccess(res, { template, release: newVer }, `Template ${version} published successfully`, 201)
+  return sendSuccess(res, { template, release: newVer }, `Template ${version} published and synced to active clients`, 201)
 })
 
 // Get template version history
@@ -179,6 +205,7 @@ export const rollbackTemplate = asyncHandler(async (req, res, next) => {
     ...item,
     status: item.version === version ? 'active' : 'archived',
   })))
+  await syncTemplateToClients(template)
   return sendSuccess(res, template, `Rolled back to template version ${version}`)
 })
 
@@ -187,5 +214,6 @@ export const resetTemplate = asyncHandler(async (req, res) => {
   const template = JSON.parse(JSON.stringify(defaultTemplate))
   await saveBlogSetupSetting('template', 'global', template)
   await saveBlogSetupSetting('template-versions', 'global', [])
+  await syncTemplateToClients(template)
   return sendSuccess(res, template, 'Template configurations restored to defaults')
 })
