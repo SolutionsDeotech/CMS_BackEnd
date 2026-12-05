@@ -19,6 +19,7 @@ import pageRoutes from './routes/pageRoutes.js'
 import clientRoutes from './routes/clientRoutes.js'
 import { opsRouter } from './routes/opsRoutes.js'
 import { swaggerRouter } from './routes/swaggerRoutes.js'
+import { verifyToken, requireAdmin } from './middleware/auth.js'
 import blogSetupRoutes from './routes/blogSetupRoutes.js'
 import invitationRoutes, { emailRoutes } from './routes/invitationRoutes.js'
 import internalRoutes from './routes/internalRoutes.js'
@@ -304,13 +305,13 @@ app.get('/api/v1', (req, res) => {
 // Mount API route groups
 const apiPrefix = process.env.API_PREFIX || '/api/v1'
 
-// Mount Swagger interactive documentation and openapi.json
+// Mount Swagger interactive documentation and openapi.json (SuperAdmin only)
 app.use(apiPrefix, swaggerRouter)
-app.get('/api-docs', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/swagger', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/swagger-ui', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/docs', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/openapi.json', (req, res) => res.redirect(`${apiPrefix}/openapi.json`))
+app.get('/api-docs', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/swagger', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/swagger-ui', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/docs', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/openapi.json', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/openapi.json`))
 
 app.use(`${apiPrefix}/auth`, authRoutes)
 app.use(`${apiPrefix}/posts`, postRoutes)
