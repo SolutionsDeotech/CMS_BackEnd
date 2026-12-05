@@ -1,17 +1,16 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import sharp from 'sharp'
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import { sendSuccess, formatPostDate } from '../utils/helpers.js'
+import { getUploadsRoot } from '../utils/uploadPath.js'
 import store from '../services/store.js'
 import Media from '../models/Media.js'
 import { isDbConnected } from '../config/db.js'
 import { isGlobalAdminUser } from '../middleware/auth.js'
 
-const backendRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const uploadsRoot = path.resolve(backendRoot, 'uploads')
+const uploadsRoot = getUploadsRoot()
 
 async function unlinkLocalUpload(url) {
   if (!url || typeof url !== 'string') return
