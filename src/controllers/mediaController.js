@@ -8,7 +8,7 @@ import { getUploadsRoot } from '../utils/uploadPath.js'
 import store from '../services/store.js'
 import Media from '../models/Media.js'
 import { isDbConnected } from '../config/db.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, getAuthorizedClientIds, isClientAuthorizedForUser, resolveAuthorizedTargetClientId } from '../middleware/auth.js'
 
 const uploadsRoot = getUploadsRoot()
 
@@ -77,7 +77,11 @@ export const getMedia = asyncHandler(async (req, res, next) => {
     if (!user.clientId) {
       return sendSuccess(res, [], 'Media items retrieved successfully')
     }
-    clientId = user.clientId
+    const { allowed, clientId: resolved } = await resolveAuthorizedTargetClientId(user, clientId)
+    if (!allowed) {
+      return next(new AppError('Forbidden: You are not authorized to access media for this client.', 403))
+    }
+    clientId = resolved
   }
 
   if (isDbConnected()) {
@@ -111,7 +115,11 @@ export const uploadMedia = asyncHandler(async (req, res, next) => {
 
   const user = req.user
   const isGlobalAdmin = isGlobalAdminUser(user)
-  const targetClientId = (!isGlobalAdmin && user?.clientId) ? user.clientId : (req.body?.clientId || req.headers?.['x-client-id'] || user?.clientId || null)
+  const requestedClientId = req.body?.clientId || req.headers?.['x-client-id']
+  const { allowed, clientId: targetClientId } = await resolveAuthorizedTargetClientId(user, requestedClientId)
+  if (!isGlobalAdmin && !allowed) {
+    return next(new AppError('Forbidden: You are not authorized to upload media for this client.', 403))
+  }
 
   const file = req.file || req.files[0]
   const isImage = file.mimetype.startsWith('image/')
@@ -171,8 +179,8 @@ export const deleteMedia = asyncHandler(async (req, res, next) => {
       return next(new AppError('Media item not found', 404))
     }
 
-    if (!isGlobalAdmin && user?.clientId && existing.clientId !== user.clientId) {
-      return next(new AppError('Tenant Isolation: Cannot delete media outside your assigned website.', 403))
+    if (!isGlobalAdmin && user?.clientId && !(await isClientAuthorizedForUser(user, existing.clientId))) {
+      return next(new AppError('Tenant Isolation: Cannot delete media outside your authorized websites.', 403))
     }
 
     await Media.findByIdAndDelete(existing._id)
@@ -189,8 +197,8 @@ export const deleteMedia = asyncHandler(async (req, res, next) => {
     return next(new AppError('Media item not found', 404))
   }
 
-  if (!isGlobalAdmin && user?.clientId && item.clientId !== user.clientId) {
-    return next(new AppError('Tenant Isolation: Cannot delete media outside your assigned website.', 403))
+  if (!isGlobalAdmin && user?.clientId && !(await isClientAuthorizedForUser(user, item.clientId))) {
+    return next(new AppError('Tenant Isolation: Cannot delete media outside your authorized websites.', 403))
   }
 
   store.media = store.media.filter((m) => String(m.id) !== String(id) && m.key !== id)
@@ -215,7 +223,8 @@ export const batchDeleteMedia = asyncHandler(async (req, res, next) => {
       ],
     }
     if (!isGlobalAdmin && user?.clientId) {
-      filter.clientId = user.clientId
+      const authorizedIds = await getAuthorizedClientIds(user)
+      filter.clientId = { $in: authorizedIds }
     }
     const itemsToDelete = await Media.find(filter).select('url').lean()
     await Media.deleteMany(filter)
@@ -227,9 +236,10 @@ export const batchDeleteMedia = asyncHandler(async (req, res, next) => {
     return next(new AppError('Database service is unavailable', 503))
   }
 
+  const authorizedBatchIds = (!isGlobalAdmin && user?.clientId) ? await getAuthorizedClientIds(user) : null
   const keySet = new Set(keys)
   store.media = store.media.filter((item) => {
-    if (!isGlobalAdmin && user?.clientId && item.clientId !== user.clientId) return true
+    if (authorizedBatchIds && !authorizedBatchIds.includes(String(item.clientId))) return true
     return !keySet.has(item.key) && !keySet.has(String(item.id))
   })
 
@@ -251,8 +261,8 @@ export const renameMedia = asyncHandler(async (req, res, next) => {
     const existing = await Media.findOne({ $or: query })
     if (!existing) return next(new AppError('Media item not found', 404))
 
-    if (!isGlobalAdmin && user?.clientId && existing.clientId !== user.clientId) {
-      return next(new AppError('Tenant Isolation: Cannot rename media outside your assigned website.', 403))
+    if (!isGlobalAdmin && user?.clientId && !(await isClientAuthorizedForUser(user, existing.clientId))) {
+      return next(new AppError('Tenant Isolation: Cannot rename media outside your authorized websites.', 403))
     }
 
     existing.name = name.trim()

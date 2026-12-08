@@ -6,7 +6,7 @@ import Category from '../models/Category.js'
 import Tag from '../models/Tag.js'
 import { isDbConnected } from '../config/db.js'
 import { resolveClientId } from './postsController.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, getAuthorizedClientIds } from '../middleware/auth.js'
 
 function normalizeCategory(c) {
   const item = c?.toObject ? c.toObject() : c
@@ -40,7 +40,16 @@ export const getCategories = asyncHandler(async (req, res, next) => {
     }
     clientId = await resolveClientId(clientId)
   } else if (!isGlobalAdmin && user.clientId) {
-    clientId = await resolveClientId(user.clientId)
+    const authorizedIds = await getAuthorizedClientIds(user)
+    if (clientId && clientId !== 'all') {
+      const resolvedReqClient = await resolveClientId(clientId)
+      if (!authorizedIds.includes(String(clientId)) && !authorizedIds.includes(String(resolvedReqClient))) {
+        return next(new AppError('Forbidden: You are not authorized to access categories for this client.', 403))
+      }
+      clientId = resolvedReqClient || clientId
+    } else {
+      clientId = await resolveClientId(user.clientId)
+    }
   } else {
     if (clientId === 'all') clientId = null
     else if (clientId) clientId = await resolveClientId(clientId)
@@ -238,7 +247,16 @@ export const getTags = asyncHandler(async (req, res, next) => {
     }
     clientId = await resolveClientId(clientId)
   } else if (!isGlobalAdmin && user.clientId) {
-    clientId = await resolveClientId(user.clientId)
+    const authorizedIds = await getAuthorizedClientIds(user)
+    if (clientId && clientId !== 'all') {
+      const resolvedReqClient = await resolveClientId(clientId)
+      if (!authorizedIds.includes(String(clientId)) && !authorizedIds.includes(String(resolvedReqClient))) {
+        return next(new AppError('Forbidden: You are not authorized to access categories for this client.', 403))
+      }
+      clientId = resolvedReqClient || clientId
+    } else {
+      clientId = await resolveClientId(user.clientId)
+    }
   } else {
     if (clientId === 'all') clientId = null
     else if (clientId) clientId = await resolveClientId(clientId)

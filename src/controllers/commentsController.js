@@ -6,7 +6,7 @@ import Comment from '../models/Comment.js'
 import Post from '../models/Post.js'
 import { isDbConnected } from '../config/db.js'
 import { getBlogSetupSetting, saveBlogSetupSetting } from '../services/blogSetupSettings.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, isClientAuthorizedForUser, resolveAuthorizedTargetClientId } from '../middleware/auth.js'
 import { dispatchIntegrationAlerts } from '../services/alertService.js'
 import mongoose from 'mongoose'
 
@@ -39,7 +39,11 @@ export const getComments = asyncHandler(async (req, res, next) => {
   const user = req.user
   const isGlobalAdmin = isGlobalAdminUser(user)
   if (user && !isGlobalAdmin) {
-    clientId = user.clientId || clientId || null
+    const { allowed, clientId: resolved } = await resolveAuthorizedTargetClientId(user, clientId)
+    if (!allowed) {
+      return next(new AppError('Forbidden: You are not authorized to access comments for this client.', 403))
+    }
+    clientId = resolved
   }
 
   if (isDbConnected()) {
@@ -285,7 +289,7 @@ export const updateCommentStatus = asyncHandler(async (req, res, next) => {
   }
 
   const isGlobalAdmin = isGlobalAdminUser(req.user)
-  if (req.user && !isGlobalAdmin && comment.clientId && req.user.clientId && comment.clientId !== req.user.clientId) {
+  if (req.user && !isGlobalAdmin && comment.clientId && !(await isClientAuthorizedForUser(req.user, comment.clientId))) {
     return next(new AppError('Forbidden: Cannot modify comments for another tenant', 403))
   }
 
@@ -304,7 +308,7 @@ export const updateComment = asyncHandler(async (req, res, next) => {
   }
 
   const isGlobalAdmin = isGlobalAdminUser(req.user)
-  if (req.user && !isGlobalAdmin && comment.clientId && req.user.clientId && comment.clientId !== req.user.clientId) {
+  if (req.user && !isGlobalAdmin && comment.clientId && !(await isClientAuthorizedForUser(req.user, comment.clientId))) {
     return next(new AppError('Forbidden: Cannot modify comments for another tenant', 403))
   }
 
@@ -326,7 +330,7 @@ export const deleteComment = asyncHandler(async (req, res, next) => {
   }
 
   const isGlobalAdmin = isGlobalAdminUser(req.user)
-  if (req.user && !isGlobalAdmin && comment.clientId && req.user.clientId && comment.clientId !== req.user.clientId) {
+  if (req.user && !isGlobalAdmin && comment.clientId && !(await isClientAuthorizedForUser(req.user, comment.clientId))) {
     return next(new AppError('Forbidden: Cannot delete comments for another tenant', 403))
   }
 

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import asyncHandler from '../utils/asyncHandler.js'
 import AppError from '../utils/AppError.js'
 import { sendSuccess } from '../utils/helpers.js'
@@ -8,8 +9,55 @@ import Activity from '../models/Activity.js'
 import { isDbConnected } from '../config/db.js'
 import { PERMISSIONS } from '../config/constants.js'
 import { getBlogSetupSetting, saveBlogSetupSetting } from '../services/blogSetupSettings.js'
-import { sendWelcomeRegistrationEmail, getPrimaryFrontendUrl } from '../services/emailService.js'
+import { sendAccountActivationEmail, getPrimaryFrontendUrl } from '../services/emailService.js'
+import { isGlobalAdminUser, getAuthorizedClientIds, isClientAuthorizedForUser } from '../middleware/auth.js'
 import magicAuthService from '../services/magicAuthService.js'
+
+function buildInitialOnboarding(websiteUrl = '') {
+  const cleanUrl = String(websiteUrl || '').trim().replace(/\/+$/, '')
+  let domainName = cleanUrl
+  try {
+    domainName = new URL(cleanUrl.startsWith('http') ? cleanUrl : `https://${cleanUrl}`).hostname
+  } catch {
+    domainName = cleanUrl.replace(/^https?:\/\//i, '').split('/')[0]
+  }
+  const token = crypto.randomBytes(8).toString('hex')
+  const metaToken = crypto.randomBytes(10).toString('hex')
+  const fileToken = crypto.randomBytes(6).toString('hex')
+  return {
+    isCompleted: false,
+    completedAt: null,
+    wizard: {
+      websiteUrl: cleanUrl,
+      normalizedUrl: cleanUrl,
+      domainName,
+      reachabilityStatus: 'untested',
+      verificationStatus: 'pending',
+      verificationMethod: 'dns-txt',
+      txtRecordKey: '_ctm-challenge',
+      txtRecordValue: `ctm-verify=${token}`,
+      metaTagToken: metaToken,
+      metaTagSnippet: `<meta name="cms-site-verification" content="${metaToken}" />`,
+      verificationFileName: `cms-verify-${fileToken}.txt`,
+      verificationFileContent: `cms-site-verification=${fileToken}`,
+      locationType: 'subdirectory',
+      subdirectoryPath: 'blog',
+      resultingUrl: cleanUrl ? `${cleanUrl}/blog` : '',
+      integrationMethod: '',
+    },
+  }
+}
+
+async function isAuthorizedForClient(user, client) {
+  if (!user) return true
+  if (isGlobalAdminUser(user)) return true
+  if (!client) return false
+  const candidates = [client.customId, client.id, client._id ? String(client._id) : '']
+    .filter(Boolean)
+    .map((v) => String(v))
+  const authorizedIds = await getAuthorizedClientIds(user)
+  return candidates.some((cid) => authorizedIds.includes(cid))
+}
 
 function normalizeClient(client) {
   const item = client?.toObject ? client.toObject() : client
@@ -113,7 +161,14 @@ export const clearClientsCache = () => {
 
 export const getClients = asyncHandler(async (req, res, next) => {
   const { industry, status, q } = req.query
-  const cacheKey = JSON.stringify({ industry: industry || '', status: status || '', q: q || '' })
+  const isGlobal = !req.user || isGlobalAdminUser(req.user)
+  const authorizedIds = isGlobal ? null : await getAuthorizedClientIds(req.user)
+  const scopeKey = isGlobal ? 'GLOBAL' : (authorizedIds.length ? authorizedIds.join(',') : 'NONE')
+  const cacheKey = JSON.stringify({ scopeKey, industry: industry || '', status: status || '', q: q || '' })
+
+  if (!isGlobal && authorizedIds.length === 0) {
+    return sendSuccess(res, [], 'Clients retrieved successfully')
+  }
 
   if (isDbConnected()) {
     const cached = clientsMemoryCache.get(cacheKey)
@@ -122,51 +177,61 @@ export const getClients = asyncHandler(async (req, res, next) => {
     }
 
     const filter = {}
+    if (!isGlobal) {
+      const objectIds = authorizedIds.filter((cid) => /^[0-9a-fA-F]{24}$/.test(cid))
+      const tenantMatch = [{ customId: { $in: authorizedIds } }]
+      if (objectIds.length > 0) {
+        tenantMatch.push({ _id: { $in: objectIds } })
+      }
+      filter.$or = tenantMatch
+    }
     if (industry && industry !== 'All Industries') filter.industry = industry
     if (status && status !== 'all') filter.status = status
     if (q) filter.websiteName = { $regex: q, $options: 'i' }
 
     let clients = await Client.find(filter).sort({ createdAt: -1 })
 
-    // Auto-sync any onboarding websites that don't yet exist in the Client collection
-    try {
-      const onboardingSites = await getBlogSetupSetting('onboarding-websites', 'global', {})
-      const existingIds = new Set(clients.map((c) => c.customId || String(c._id)))
-      const missingSites = Object.values(onboardingSites).filter((s) => s && s.id && !existingIds.has(s.id))
+    // Auto-sync any onboarding websites that don't yet exist in the Client collection (global admins only)
+    if (isGlobal) {
+      try {
+        const onboardingSites = await getBlogSetupSetting('onboarding-websites', 'global', {})
+        const existingIds = new Set(clients.map((c) => c.customId || String(c._id)))
+        const missingSites = Object.values(onboardingSites).filter((s) => s && s.id && !existingIds.has(s.id))
 
-      for (const site of missingSites) {
-        try {
-          const siteUrl = site.url || site.wizard?.websiteUrl || site.wizard?.resultingUrl || ''
-          const siteName = site.name || site.details?.blogName || 'Tenant Website'
-          const isCompleted = Boolean(site.isCompleted || site.status === 'active')
-          const created = await Client.create({
-            customId: site.id,
-            websiteName: siteName,
-            websiteUrl: siteUrl,
-            industry: site.industry || 'Technology & Cloud',
-            status: site.status || (isCompleted ? 'active' : 'pending'),
-            onboarding: { isCompleted, completedAt: isCompleted ? new Date().toISOString() : null },
-            clientAdmin: {
-              name: 'Admin',
-              email: 'admin@domain.com',
-              phone: '',
-              role: 'Client Admin',
-            },
-            theme: {
-              websiteUrl: siteUrl,
+        for (const site of missingSites) {
+          try {
+            const siteUrl = site.url || site.wizard?.websiteUrl || site.wizard?.resultingUrl || ''
+            const siteName = site.name || site.details?.blogName || 'Tenant Website'
+            const isCompleted = Boolean(site.isCompleted || site.status === 'active')
+            const created = await Client.create({
+              customId: site.id,
               websiteName: siteName,
-            },
-            stats: { totalPosts: 0, writersCount: 0, monthlyViews: '0' },
-            notes: site.details?.tagline || 'Onboarded publication',
-          })
-          clients.push(created)
-        } catch {
-          const existing = await Client.findOne({ customId: site.id })
-          if (existing && !existingIds.has(site.id)) clients.push(existing)
+              websiteUrl: siteUrl,
+              industry: site.industry || 'Technology & Cloud',
+              status: site.status || (isCompleted ? 'active' : 'pending'),
+              onboarding: { isCompleted, completedAt: isCompleted ? new Date().toISOString() : null },
+              clientAdmin: {
+                name: 'Admin',
+                email: 'admin@domain.com',
+                phone: '',
+                role: 'Client Admin',
+              },
+              theme: {
+                websiteUrl: siteUrl,
+                websiteName: siteName,
+              },
+              stats: { totalPosts: 0, writersCount: 0, monthlyViews: '0' },
+              notes: site.details?.tagline || 'Onboarded publication',
+            })
+            clients.push(created)
+          } catch {
+            const existing = await Client.findOne({ customId: site.id })
+            if (existing && !existingIds.has(site.id)) clients.push(existing)
+          }
         }
+      } catch {
+        // Continue with retrieved clients
       }
-    } catch {
-      // Continue with retrieved clients
     }
 
     const normalizedClients = clients.map(normalizeClient)
@@ -178,30 +243,33 @@ export const getClients = asyncHandler(async (req, res, next) => {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  try {
-    const onboardingSites = await getBlogSetupSetting('onboarding-websites', 'global', {})
-    const existingIds = new Set(store.clients.map((c) => c.customId || c.id))
-    Object.values(onboardingSites).forEach((site) => {
-      if (site && site.id && !existingIds.has(site.id)) {
-        const siteUrl = site.url || site.wizard?.websiteUrl || site.wizard?.resultingUrl || ''
-        const siteName = site.name || site.details?.blogName || 'Tenant Website'
-        store.clients.push({
-          id: site.id,
-          customId: site.id,
-          websiteName: siteName,
-          websiteUrl: siteUrl,
-          industry: site.industry || 'Technology & Cloud',
-          status: site.status || (site.isCompleted ? 'active' : 'pending'),
-          clientAdmin: { name: 'Admin', email: 'admin@domain.com', phone: '', role: 'Client Admin' },
-          theme: { websiteUrl: siteUrl, websiteName: siteName },
-          stats: { totalPosts: 0, writersCount: 0, monthlyViews: '0' },
-          notes: 'Onboarded publication',
-        })
-      }
-    })
-  } catch {}
+  if (isGlobal) {
+    try {
+      const onboardingSites = await getBlogSetupSetting('onboarding-websites', 'global', {})
+      const existingIds = new Set(store.clients.map((c) => c.customId || c.id))
+      Object.values(onboardingSites).forEach((site) => {
+        if (site && site.id && !existingIds.has(site.id)) {
+          const siteUrl = site.url || site.wizard?.websiteUrl || site.wizard?.resultingUrl || ''
+          const siteName = site.name || site.details?.blogName || 'Tenant Website'
+          store.clients.push({
+            id: site.id,
+            customId: site.id,
+            websiteName: siteName,
+            websiteUrl: siteUrl,
+            industry: site.industry || 'Technology & Cloud',
+            status: site.status || (site.isCompleted ? 'active' : 'pending'),
+            clientAdmin: { name: 'Admin', email: 'admin@domain.com', phone: '', role: 'Client Admin' },
+            theme: { websiteUrl: siteUrl, websiteName: siteName },
+            stats: { totalPosts: 0, writersCount: 0, monthlyViews: '0' },
+            notes: 'Onboarded publication',
+          })
+        }
+      })
+    } catch {}
+  }
 
   let clients = store.clients.filter((c) => {
+    if (!isGlobal && !authorizedIds.includes(String(c.customId || '')) && !authorizedIds.includes(String(c.id || ''))) return false
     if (industry && industry !== 'All Industries' && c.industry !== industry) return false
     if (status && status !== 'all' && c.status !== status) return false
     if (q && !c.websiteName.toLowerCase().includes(q.toLowerCase())) return false
@@ -219,6 +287,9 @@ export const getClientById = asyncHandler(async (req, res, next) => {
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
     const client = await Client.findOne({ $or: query })
     if (!client) return next(new AppError(`Client not found with id: ${id}`, 404))
+    if (!(await isAuthorizedForClient(req.user, client))) {
+      return next(new AppError('Forbidden: You are not authorized to access this client.', 403))
+    }
     return sendSuccess(res, normalizeClient(client), 'Client details retrieved')
   }
 
@@ -229,6 +300,9 @@ export const getClientById = asyncHandler(async (req, res, next) => {
   const client = store.clients.find((c) => c.id === id || c.customId === id)
   if (!client) {
     return next(new AppError(`Client not found with id: ${id}`, 404))
+  }
+  if (!(await isAuthorizedForClient(req.user, client))) {
+    return next(new AppError('Forbidden: You are not authorized to access this client.', 403))
   }
   return sendSuccess(res, normalizeClient(client), 'Client details retrieved')
 })
@@ -244,13 +318,53 @@ export const createClient = asyncHandler(async (req, res, next) => {
   const adminPassword = clientAdmin?.password || req.body.adminPassword || 'TempPass123!'
   const adminEmail = clientAdmin?.email ? clientAdmin.email.trim().toLowerCase() : ''
   const adminName = clientAdmin?.name ? clientAdmin.name.trim() : (websiteName + ' Admin')
+  const rawActivationToken = adminEmail ? crypto.randomBytes(32).toString('hex') : ''
+  const hashedActivationToken = rawActivationToken
+    ? crypto.createHash('sha256').update(rawActivationToken).digest('hex')
+    : ''
+  const activationExpires = rawActivationToken ? new Date(Date.now() + 24 * 60 * 60 * 1000) : undefined
+  const activationUrl = rawActivationToken
+    ? `${getPrimaryFrontendUrl(req)}/activate-account?token=${rawActivationToken}`
+    : ''
+
+  const isGlobal = !req.user || isGlobalAdminUser(req.user)
+  let resolvedParentClientId = null
+
+  if (!isGlobal) {
+    const callerClientId = String(req.user?.clientId || '').trim()
+    if (!callerClientId) {
+      return next(new AppError('Forbidden: Only an authorized Parent Client Admin or Super Admin can create clients.', 403))
+    }
+    let callerClient = null
+    if (isDbConnected()) {
+      const callerQuery = [{ customId: callerClientId }]
+      if (/^[0-9a-fA-F]{24}$/.test(callerClientId)) callerQuery.push({ _id: callerClientId })
+      callerClient = await Client.findOne({ $or: callerQuery }).select('customId parentClientId').lean()
+    } else {
+      callerClient = store.clients.find((c) => c.customId === callerClientId || c.id === callerClientId)
+    }
+    if (callerClient?.parentClientId) {
+      return next(new AppError('Forbidden: Child Client Admins cannot create child clients.', 403))
+    }
+    resolvedParentClientId = callerClient?.customId || callerClientId
+  } else if (req.body.parentClientId) {
+    resolvedParentClientId = String(req.body.parentClientId).trim() || null
+  }
 
   const clientData = {
     customId,
+    parentClientId: resolvedParentClientId,
+    createdBy: req.user?._id || null,
+    createdByEmail: req.user?.email || '',
     websiteName,
     websiteUrl,
     industry: industry || 'SaaS & Tech',
-    status: 'active',
+    status: adminEmail ? 'pending' : 'active',
+    onboarding: buildInitialOnboarding(websiteUrl),
+    theme: {
+      websiteUrl,
+      websiteName,
+    },
     clientAdmin: {
       name: adminName,
       email: adminEmail,
@@ -268,7 +382,7 @@ export const createClient = asyncHandler(async (req, res, next) => {
   if (isDbConnected()) {
     const created = await Client.create(clientData)
 
-    // Requirement A.1 & Hierarchy: Provision Tenant Admin user account with password
+    // Requirement A.1 & Hierarchy: Provision Tenant Admin user account requiring email activation
     if (adminEmail) {
       let existingUser = await User.findOne({ email: adminEmail })
       if (!existingUser) {
@@ -280,16 +394,21 @@ export const createClient = asyncHandler(async (req, res, next) => {
           userType: 'Admin',
           permission: PERMISSIONS.FULL_ACCESS,
           clientId: customId,
-          status: 'active',
+          status: 'pending_invite',
+          emailVerified: false,
+          activationToken: hashedActivationToken,
+          activationExpires,
           mustChangePassword: false,
           createdBy: req.user?._id || null,
           createdByEmail: req.user?.email || '',
         })
-        sendWelcomeRegistrationEmail({
+        sendAccountActivationEmail({
           email: adminEmail,
           name: adminName,
-          role: 'Tenant Admin',
-        }).catch((err) => console.error('Failed to send admin welcome email:', err))
+          role: 'Client Admin',
+          clientName: websiteName,
+          activationUrl,
+        }).catch((err) => console.error('Failed to send admin activation email:', err))
       } else {
         existingUser.clientId = customId
         existingUser.role = 'OwnerAdmin'
@@ -301,6 +420,7 @@ export const createClient = asyncHandler(async (req, res, next) => {
       }
     }
 
+    clearClientsCache()
     return sendSuccess(res, normalizeClient(created), 'Client onboarded successfully', 201)
   }
 
@@ -329,16 +449,21 @@ export const createClient = asyncHandler(async (req, res, next) => {
         userType: 'Admin',
         permission: PERMISSIONS.FULL_ACCESS,
         clientId: customId,
-        status: 'active',
+        status: 'pending_invite',
+        emailVerified: false,
+        activationToken: hashedActivationToken,
+        activationExpires,
         mustChangePassword: false,
         createdBy: req.user?._id || null,
         createdByEmail: req.user?.email || '',
       })
-      sendWelcomeRegistrationEmail({
+      sendAccountActivationEmail({
         email: adminEmail,
         name: adminName,
-        role: 'Tenant Admin',
-      }).catch((err) => console.error('Failed to send admin welcome email:', err))
+        role: 'Client Admin',
+        clientName: websiteName,
+        activationUrl,
+      }).catch((err) => console.error('Failed to send admin activation email:', err))
     }
   }
 
@@ -348,12 +473,15 @@ export const createClient = asyncHandler(async (req, res, next) => {
 
 export const updateClient = asyncHandler(async (req, res, next) => {
   const { id } = req.params
-  const updates = req.body
+  const updates = { ...req.body }
 
-  const isSuperAdmin = Boolean(req.user?.isPrimaryAdmin || req.user?.role === 'SuperAdmin' || req.user?.role === 'Super Admin')
-  if (req.user && !isSuperAdmin && req.user.clientId) {
-    if (id !== req.user.clientId && id !== String(req.user.clientId)) {
-      return next(new AppError('Forbidden: You can only update your own website details.', 403))
+  const isSuperAdmin = !req.user || isGlobalAdminUser(req.user)
+  if (!isSuperAdmin) {
+    delete updates.parentClientId
+    delete updates.createdBy
+    delete updates.createdByEmail
+    if (!(await isClientAuthorizedForUser(req.user, id))) {
+      return next(new AppError('Forbidden: You can only update your own authorized website details.', 403))
     }
   }
 
@@ -423,6 +551,11 @@ export const updateClient = asyncHandler(async (req, res, next) => {
 
 export const deleteClient = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+
+  const isSuperAdmin = !req.user || isGlobalAdminUser(req.user)
+  if (!isSuperAdmin && !(await isClientAuthorizedForUser(req.user, id))) {
+    return next(new AppError('Forbidden: You are not authorized to delete another client.', 403))
+  }
 
   if (isDbConnected()) {
     const query = [{ customId: id }]

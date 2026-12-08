@@ -10,7 +10,19 @@ import Client from '../models/Client.js'
 import { isDbConnected } from '../config/db.js'
 import { dispatchWebhook, stageWebhookOutbox, dispatchImmediateOutboxDelivery } from '../services/webhookService.js'
 import { normalizeScheduledDate, validateScheduledDate, processDueScheduledPosts } from '../services/scheduledPostService.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, getAuthorizedClientIds, isClientAuthorizedForUser } from '../middleware/auth.js'
+
+async function isUserAuthorizedForPostClient(user, targetClientId) {
+  if (!user) return false
+  if (isGlobalAdminUser(user)) return true
+  if (!targetClientId) return true
+  if (await isClientAuthorizedForUser(user, targetClientId)) return true
+  if (user.clientId) {
+    const aliases = await resolveClientAliases(user.clientId)
+    if (aliases.includes(targetClientId)) return true
+  }
+  return false
+}
 
 export async function withOptionalTransaction(operation) {
   if (!isDbConnected()) {
@@ -262,8 +274,17 @@ export const getPosts = asyncHandler(async (req, res, next) => {
     }
     clientId = await resolveClientId(clientId)
   } else if (!isGlobalAdmin && user.clientId) {
-    // Authenticated non-global admin (Tenant Writer, Editor, Viewer, etc.)
-    clientId = user.clientId
+    // Authenticated non-global admin: allow own client or authorized child clients, reject unauthorized
+    const authorizedIds = await getAuthorizedClientIds(user)
+    if (clientId && clientId !== 'all') {
+      const resolvedReqClient = await resolveClientId(clientId)
+      if (!authorizedIds.includes(String(clientId)) && !authorizedIds.includes(String(resolvedReqClient))) {
+        return next(new AppError('Forbidden: You are not authorized to access posts for this client.', 403))
+      }
+      clientId = resolvedReqClient || clientId
+    } else {
+      clientId = user.clientId
+    }
   } else {
     // Global admin / Admin can view all if clientId is omitted or 'all', or view specific selected clientId
     if (clientId === 'all') clientId = null
@@ -572,8 +593,23 @@ export const createPost = asyncHandler(async (req, res, next) => {
   const isGlobalAdmin = isGlobalAdminUser(user)
   const isWriter = user && (user.role === 'Content Writer' || user.userType === 'Content Writer')
 
-  // Scoped clientId: non-global admin always uses own assigned tenant
-  const effectiveClientId = (!isGlobalAdmin && user?.clientId) ? user.clientId : (clientId || req.headers?.['x-client-id'] || user?.clientId || null)
+  // Scoped clientId: allow own client or authorized child clients for Parent Client Admins
+  const requestedClient = clientId || req.headers?.['x-client-id']
+  let effectiveClientId = user?.clientId || null
+  if (isGlobalAdmin || !user?.clientId) {
+    effectiveClientId = requestedClient || user?.clientId || null
+  } else if (requestedClient) {
+    if (!(await isUserAuthorizedForPostClient(user, requestedClient))) {
+      return next(
+        new AppError(
+          `Tenant Isolation: You are not authorized to create posts for client (${requestedClient}).`,
+          403,
+          { code: 'TENANT_ISOLATION_VIOLATION' }
+        )
+      )
+    }
+    effectiveClientId = requestedClient
+  }
 
   // Requirement: Content Writer cannot publish without permission
   let postStatus = status
@@ -735,15 +771,11 @@ export const updatePost = asyncHandler(async (req, res, next) => {
     return next(new AppError(`Blog post not found with id: ${id}`, 404))
   }
 
-  // Tenant Isolation: Non-global admins can only edit posts belonging to their assigned clientId
-  let userAliases = []
-  if (user?.clientId) {
-    userAliases = await resolveClientAliases(user.clientId)
-  }
-  if (!isGlobalAdmin && user?.clientId && existingPost.clientId !== user.clientId && !userAliases.includes(existingPost.clientId)) {
+  // Tenant Isolation: Non-global admins can only edit posts belonging to their authorized client(s)
+  if (!isGlobalAdmin && user?.clientId && !(await isUserAuthorizedForPostClient(user, existingPost.clientId))) {
     return next(
       new AppError(
-        `Tenant Isolation: You are not authorized to modify posts outside your assigned website (${user.clientId}).`,
+        `Tenant Isolation: You are not authorized to modify posts outside your authorized websites.`,
         403,
         { code: 'TENANT_ISOLATION_VIOLATION' }
       )
@@ -916,11 +948,7 @@ export const deletePost = asyncHandler(async (req, res, next) => {
   }
 
   // Tenant Isolation
-  let userAliases = []
-  if (user?.clientId) {
-    userAliases = await resolveClientAliases(user.clientId)
-  }
-  if (!isGlobalAdmin && user?.clientId && existingPost.clientId !== user.clientId && !userAliases.includes(existingPost.clientId)) {
+  if (!isGlobalAdmin && user?.clientId && !(await isUserAuthorizedForPostClient(user, existingPost.clientId))) {
     return next(
       new AppError(
         `Tenant Isolation: You are not authorized to delete posts from other websites.`,
@@ -1021,11 +1049,7 @@ export const updatePostStatus = asyncHandler(async (req, res, next) => {
   }
 
   // Tenant Isolation
-  let userAliases = []
-  if (user?.clientId) {
-    userAliases = await resolveClientAliases(user.clientId)
-  }
-  if (!isGlobalAdmin && user?.clientId && existingPost.clientId !== user.clientId && !userAliases.includes(existingPost.clientId)) {
+  if (!isGlobalAdmin && user?.clientId && !(await isUserAuthorizedForPostClient(user, existingPost.clientId))) {
     return next(new AppError('Tenant Isolation: Unauthorized cross-tenant modification.', 403))
   }
 

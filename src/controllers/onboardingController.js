@@ -13,7 +13,8 @@ import {
   getPrimaryFrontendUrl,
 } from '../services/emailService.js'
 import Invitation from '../models/Invitation.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, getAuthorizedClientIds, isClientAuthorizedForUser } from '../middleware/auth.js'
+import { clearClientsCache } from './clientsController.js'
 import { safeFetchHtml } from '../utils/ssrfValidator.js'
 
 // Test fixtures strictly scoped to automated test environment (zero production/runtime leakage)
@@ -107,9 +108,45 @@ const loadOnboardingWebsites = async () => {
           return Boolean(domain && kDomain && domain === kDomain)
         })
 
+        // Ensure verification tokens exist and are persisted once on the Client document
+        const existingWizard = client.onboarding?.wizard || {}
+        const needsVerificationTokens = !existingWizard.txtRecordValue || !existingWizard.txtRecordKey
+        let persistedWizard = existingWizard
+        if (needsVerificationTokens) {
+          const rand = randomUUID().replace(/-/g, '')
+          const dnsToken = rand.slice(0, 16)
+          const metaToken = existingWizard.metaTagToken || rand.slice(0, 20)
+          const fileToken = rand.slice(20, 32) || rand.slice(0, 12)
+          persistedWizard = {
+            ...existingWizard,
+            websiteUrl: existingWizard.websiteUrl || client.websiteUrl || '',
+            normalizedUrl: existingWizard.normalizedUrl || client.websiteUrl || '',
+            domainName: existingWizard.domainName || domain,
+            verificationMethod: existingWizard.verificationMethod || 'dns-txt',
+            verificationStatus: existingWizard.verificationStatus || 'pending',
+            txtRecordKey: existingWizard.txtRecordKey || '_ctm-challenge',
+            txtRecordValue: existingWizard.txtRecordValue || `ctm-verify=${dnsToken}`,
+            metaTagToken: metaToken,
+            metaTagSnippet: existingWizard.metaTagSnippet || `<meta name="cms-site-verification" content="${metaToken}" />`,
+            verificationFileName: existingWizard.verificationFileName || `cms-verify-${fileToken}.txt`,
+            verificationFileContent: existingWizard.verificationFileContent || `cms-site-verification=${fileToken}`,
+          }
+          if (isDbConnected() && client._id) {
+            Client.updateOne(
+              { _id: client._id },
+              { $set: { 'onboarding.wizard': persistedWizard } }
+            ).catch((err) => console.warn('Failed to backfill verification tokens on client:', err.message))
+          } else if (client.onboarding) {
+            client.onboarding.wizard = persistedWizard
+          } else {
+            client.onboarding = { isCompleted: false, completedAt: null, wizard: persistedWizard }
+          }
+        }
+
         if (!existingKey) {
           result[id] = {
             id,
+            parentClientId: client.parentClientId || null,
             name: client.websiteName,
             websiteName: client.websiteName,
             url: client.websiteUrl,
@@ -121,14 +158,14 @@ const loadOnboardingWebsites = async () => {
               websiteUrl: client.websiteUrl,
               normalizedUrl: client.websiteUrl,
               domainName: domain,
-              reachabilityStatus: client.onboarding?.wizard?.reachabilityStatus || 'untested',
-              verificationStatus: client.onboarding?.wizard?.verificationStatus || (client.status === 'active' ? 'verified' : 'pending'),
-              verificationMethod: client.onboarding?.wizard?.verificationMethod || 'dns-txt',
-              locationType: client.onboarding?.wizard?.locationType || 'subdirectory',
-              subdirectoryPath: client.onboarding?.wizard?.subdirectoryPath || 'blog',
-              resultingUrl: client.onboarding?.wizard?.resultingUrl || `${client.websiteUrl}/blog`,
-              integrationMethod: client.onboarding?.wizard?.integrationMethod || '',
-              ...(client.onboarding?.wizard || {}),
+              reachabilityStatus: persistedWizard.reachabilityStatus || 'untested',
+              verificationStatus: persistedWizard.verificationStatus || (client.status === 'active' ? 'verified' : 'pending'),
+              verificationMethod: persistedWizard.verificationMethod || 'dns-txt',
+              locationType: persistedWizard.locationType || 'subdirectory',
+              subdirectoryPath: persistedWizard.subdirectoryPath || 'blog',
+              resultingUrl: persistedWizard.resultingUrl || `${client.websiteUrl}/blog`,
+              integrationMethod: persistedWizard.integrationMethod || '',
+              ...persistedWizard,
             },
             details: {
               blogName: client.onboarding?.details?.blogName || (client.websiteName ? `${client.websiteName} Publication` : ''),
@@ -160,7 +197,18 @@ const loadOnboardingWebsites = async () => {
             result[existingKey].name = client.websiteName
             result[existingKey].websiteName = client.websiteName
           }
+          result[existingKey].parentClientId = client.parentClientId || null
           if (client.status === 'active') result[existingKey].isCompleted = true
+          result[existingKey].wizard = {
+            ...persistedWizard,
+            ...(result[existingKey].wizard || {}),
+            txtRecordKey: result[existingKey].wizard?.txtRecordKey || persistedWizard.txtRecordKey,
+            txtRecordValue: result[existingKey].wizard?.txtRecordValue || persistedWizard.txtRecordValue,
+            metaTagToken: result[existingKey].wizard?.metaTagToken || persistedWizard.metaTagToken,
+            metaTagSnippet: result[existingKey].wizard?.metaTagSnippet || persistedWizard.metaTagSnippet,
+            verificationFileName: result[existingKey].wizard?.verificationFileName || persistedWizard.verificationFileName,
+            verificationFileContent: result[existingKey].wizard?.verificationFileContent || persistedWizard.verificationFileContent,
+          }
         }
 
         // Check if a real published post exists for this client in MongoDB
@@ -226,8 +274,9 @@ const loadOnboardingWebsites = async () => {
             normalizedUrl: c.websiteUrl,
             domainName: domain,
             reachabilityStatus: 'reachable',
-            verificationStatus: 'verified',
+            verificationStatus: c.onboarding?.wizard?.verificationStatus || 'pending',
             integrationMethod: 'hosted',
+            ...(c.onboarding?.wizard || {}),
           },
           details: {
             blogName: c.websiteName,
@@ -400,15 +449,24 @@ async function saveOnboardingWebsite(site) {
 }
 
 // Get all onboarding websites
-export const getOnboardingWebsites = asyncHandler(async (req, res) => {
+export const getOnboardingWebsites = asyncHandler(async (req, res, next) => {
+  if (!req.user) {
+    return next(new AppError('Authentication required to access onboarding websites.', 401))
+  }
   const websites = await loadOnboardingWebsites()
-  if (req.user && !isGlobalAdminUser(req.user)) {
-    if (!req.user.clientId) {
+  if (!isGlobalAdminUser(req.user)) {
+    const authorizedIds = await getAuthorizedClientIds(req.user)
+    if (!authorizedIds.length) {
       return sendSuccess(res, {}, 'Onboarding websites retrieved')
     }
     const scoped = {}
     for (const [k, v] of Object.entries(websites)) {
-      if (v && (k === req.user.clientId || v.id === req.user.clientId || v.clientId === req.user.clientId)) {
+      if (
+        v &&
+        (authorizedIds.includes(String(k)) ||
+          (v.id && authorizedIds.includes(String(v.id))) ||
+          (v.clientId && authorizedIds.includes(String(v.clientId))))
+      ) {
         scoped[k] = v
       }
     }
@@ -419,8 +477,11 @@ export const getOnboardingWebsites = asyncHandler(async (req, res) => {
 
 // Get onboarding state for single website
 export const getOnboardingWebsiteById = asyncHandler(async (req, res, next) => {
+  if (!req.user) {
+    return next(new AppError('Authentication required to access onboarding website details.', 401))
+  }
   const { id } = req.params
-  if (req.user && !isGlobalAdminUser(req.user) && req.user.clientId && id !== req.user.clientId) {
+  if (!isGlobalAdminUser(req.user) && !(await isClientAuthorizedForUser(req.user, id))) {
     return next(new AppError('Access denied for this website onboarding state', 403))
   }
   const websites = await loadOnboardingWebsites()
@@ -431,6 +492,23 @@ export const getOnboardingWebsiteById = asyncHandler(async (req, res, next) => {
 
 // Register new website in onboarding hub
 export const createOnboardingWebsite = asyncHandler(async (req, res, next) => {
+  if (req.user && !isGlobalAdminUser(req.user)) {
+    const callerClientId = String(req.user.clientId || '').trim()
+    if (!callerClientId) {
+      return next(new AppError('Forbidden: Only an authorized Parent Client Admin or Super Admin can add websites.', 403))
+    }
+    let callerClient = null
+    if (isDbConnected()) {
+      const callerQuery = [{ customId: callerClientId }]
+      if (/^[0-9a-fA-F]{24}$/.test(callerClientId)) callerQuery.push({ _id: callerClientId })
+      callerClient = await Client.findOne({ $or: callerQuery }).select('parentClientId').lean()
+    } else {
+      callerClient = store.clients.find((c) => c.customId === callerClientId || c.id === callerClientId)
+    }
+    if (callerClient?.parentClientId) {
+      return next(new AppError('Forbidden: Child Client Admins cannot create child websites.', 403))
+    }
+  }
   const { name, url, domain, industry, pathType = 'subdirectory' } = req.body
   if (!name || !url) return next(new AppError('Please provide website name and URL', 400))
 
@@ -506,6 +584,9 @@ export const createOnboardingWebsite = asyncHandler(async (req, res, next) => {
     if (!existing) {
       await Client.create({
         customId: id,
+        parentClientId: req.user && !isGlobalAdminUser(req.user) ? (req.user.clientId || null) : (req.body.parentClientId || null),
+        createdBy: req.user?._id || null,
+        createdByEmail: req.user?.email || '',
         websiteName: name,
         websiteUrl: url,
         industry: industry || 'Retail & Ecommerce',
@@ -528,6 +609,9 @@ export const createOnboardingWebsite = asyncHandler(async (req, res, next) => {
     store.clients.push({
       id,
       customId: id,
+      parentClientId: req.user && !isGlobalAdminUser(req.user) ? (req.user.clientId || null) : (req.body.parentClientId || null),
+      createdBy: req.user?._id || null,
+      createdByEmail: req.user?.email || '',
       websiteName: name,
       websiteUrl: url,
       industry: industry || '',
@@ -540,12 +624,16 @@ export const createOnboardingWebsite = asyncHandler(async (req, res, next) => {
     })
   }
 
+  clearClientsCache()
   return sendSuccess(res, newSite, 'Website registered for onboarding', 201)
 })
 
 // Update website onboarding section (wizard, details, seo, invitations)
 export const updateOnboardingWebsite = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  if (req.user && !isGlobalAdminUser(req.user) && !(await isClientAuthorizedForUser(req.user, id))) {
+    return next(new AppError('Forbidden: You are not authorized to update this website onboarding state.', 403))
+  }
   const updates = req.body
 
   const websites = await loadOnboardingWebsites()
@@ -609,12 +697,16 @@ export const updateOnboardingWebsite = asyncHandler(async (req, res, next) => {
     )
   }
 
+  clearClientsCache()
   return sendSuccess(res, site, 'Onboarding progress saved successfully')
 })
 
 // Delete website from onboarding hub
 export const deleteOnboardingWebsite = asyncHandler(async (req, res, next) => {
   const { id } = req.params
+  if (req.user && !isGlobalAdminUser(req.user) && !(await isClientAuthorizedForUser(req.user, id))) {
+    return next(new AppError('Forbidden: You are not authorized to delete this website.', 403))
+  }
   const websites = await loadOnboardingWebsites()
   const site = websites[id]
   if (websites[id]) {
@@ -629,6 +721,7 @@ export const deleteOnboardingWebsite = asyncHandler(async (req, res, next) => {
     await Client.deleteMany({ $or: query })
   }
   store.clients = store.clients.filter((c) => c.id !== id && c.customId !== id)
+  clearClientsCache()
   return sendSuccess(res, null, 'Website removed from onboarding successfully')
 })
 

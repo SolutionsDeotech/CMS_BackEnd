@@ -4,6 +4,7 @@ import { sendSuccess, slugify } from '../utils/helpers.js'
 import store from '../services/store.js'
 import Page from '../models/Page.js'
 import { isDbConnected } from '../config/db.js'
+import { isGlobalAdminUser, isClientAuthorizedForUser, resolveAuthorizedTargetClientId } from '../middleware/auth.js'
 
 function normalizePage(page) {
   const value = page?.toObject ? page.toObject() : page
@@ -31,9 +32,13 @@ async function findPage(slugOrId) {
 export const getPages = asyncHandler(async (req, res, next) => {
   let { parent, status, q, clientId } = req.query
 
-  const isGlobalAdmin = Boolean(req.user?.isPrimaryAdmin)
-  if (req.user && !isGlobalAdmin && req.user.clientId) {
-    clientId = req.user.clientId
+  const isGlobalAdmin = isGlobalAdminUser(req.user)
+  if (req.user && !isGlobalAdmin) {
+    const { allowed, clientId: resolved } = await resolveAuthorizedTargetClientId(req.user, clientId)
+    if (!allowed) {
+      return next(new AppError('Forbidden: Access denied to another client pages', 403))
+    }
+    clientId = resolved
   }
 
   if (isDbConnected()) {
@@ -75,8 +80,8 @@ export const getPageByIdOrSlug = asyncHandler(async (req, res, next) => {
     return next(new AppError(`Page not found with identifier: ${slugOrId}`, 404))
   }
 
-  const isGlobalAdmin = Boolean(req.user?.isPrimaryAdmin)
-  if (req.user && !isGlobalAdmin && req.user.clientId && page.clientId && page.clientId !== req.user.clientId) {
+  const isGlobalAdmin = isGlobalAdminUser(req.user)
+  if (req.user && !isGlobalAdmin && page.clientId && !(await isClientAuthorizedForUser(req.user, page.clientId))) {
     return next(new AppError('Forbidden: Access denied to another tenant page', 403))
   }
 
@@ -90,8 +95,11 @@ export const createPage = asyncHandler(async (req, res, next) => {
     return next(new AppError('Page title is required', 400))
   }
 
-  const isGlobalAdmin = Boolean(req.user?.isPrimaryAdmin)
-  const targetClientId = (!isGlobalAdmin && req.user?.clientId) ? req.user.clientId : (clientId || req.user?.clientId || null)
+  const isGlobalAdmin = isGlobalAdminUser(req.user)
+  const { allowed, clientId: targetClientId } = await resolveAuthorizedTargetClientId(req.user, clientId)
+  if (!isGlobalAdmin && !allowed) {
+    return next(new AppError('Forbidden: Access denied to create page for another client', 403))
+  }
 
   const pageData = {
     customId: Date.now(),

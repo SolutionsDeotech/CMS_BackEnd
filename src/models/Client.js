@@ -7,6 +7,20 @@ const clientSchema = new mongoose.Schema(
       unique: true,
       index: true,
     },
+    parentClientId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    createdBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+    createdByEmail: {
+      type: String,
+      default: '',
+    },
     websiteName: {
       type: String,
       required: [true, 'Please provide website name'],

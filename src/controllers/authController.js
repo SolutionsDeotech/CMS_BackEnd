@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import asyncHandler from '../utils/asyncHandler.js'
@@ -10,6 +11,7 @@ import Activity from '../models/Activity.js'
 import { isDbConnected } from '../config/db.js'
 import { PERMISSIONS } from '../config/constants.js'
 import magicAuthService from '../services/magicAuthService.js'
+import { clearClientsCache } from './clientsController.js'
 import {
   sendPasswordResetOtpEmail,
   sendPasswordResetSuccessEmail,
@@ -135,8 +137,14 @@ export const adminLogin = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
-  if (user.status && user.status !== 'active') {
-    return next(new AppError('This account is not active. Contact your administrator.', 403))
+  if (user.status !== 'active' || user.emailVerified === false) {
+    return next(
+      new AppError(
+        'Your account is not activated yet. Please click the activation link sent to your email.',
+        403,
+        { code: 'ACCOUNT_NOT_ACTIVATED' }
+      )
+    )
   }
 
   let isMatch = false
@@ -198,8 +206,14 @@ export const userLogin = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
-  if (user.status && user.status !== 'active') {
-    return next(new AppError('This account is not active. Contact your administrator.', 403))
+  if (user.status !== 'active' || user.emailVerified === false) {
+    return next(
+      new AppError(
+        'Your account is not activated yet. Please click the activation link sent to your email.',
+        403,
+        { code: 'ACCOUNT_NOT_ACTIVATED' }
+      )
+    )
   }
 
   let isMatch = false
@@ -274,8 +288,14 @@ export const login = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
-  if (user.status && user.status !== 'active') {
-    return next(new AppError('This account is not active. Contact your administrator.', 403))
+  if (user.status !== 'active' || user.emailVerified === false) {
+    return next(
+      new AppError(
+        'Your account is not activated yet. Please click the activation link sent to your email.',
+        403,
+        { code: 'ACCOUNT_NOT_ACTIVATED' }
+      )
+    )
   }
 
   let isMatch = false
@@ -817,5 +837,83 @@ export const magicLogin = asyncHandler(async (req, res, next) => {
       client: client ? { id: client.customId || client.id || client._id, websiteName: client.websiteName, websiteUrl: client.websiteUrl } : { id: clientId },
     },
     'Impersonation session established successfully'
+  )
+})
+
+/**
+ * Activate a newly provisioned user account using a single-use email token.
+ * Supports both GET /api/v1/auth/activate/:token and POST /api/v1/auth/activate/:token.
+ */
+export const activateAccount = asyncHandler(async (req, res, next) => {
+  const rawToken = String(req.params.token || req.body?.token || '').trim()
+  if (!rawToken) {
+    return next(new AppError('Activation token is required', 400, { code: 'ACTIVATION_TOKEN_MISSING' }))
+  }
+
+  const hashedToken = crypto.createHash('sha256').update(rawToken).digest('hex')
+  let user
+
+  if (isDbConnected()) {
+    user = await User.findOne({ activationToken: hashedToken }).select('+activationToken')
+  } else {
+    if (process.env.NODE_ENV === 'production') {
+      return next(new AppError('Database service is unavailable', 503))
+    }
+    user = store.users.find((item) => item.activationToken === hashedToken)
+  }
+
+  if (!user) {
+    return next(
+      new AppError(
+        'This activation link is invalid or has already been used.',
+        400,
+        { code: 'ACTIVATION_TOKEN_INVALID' }
+      )
+    )
+  }
+
+  if (user.activationExpires && new Date(user.activationExpires).getTime() < Date.now()) {
+    return next(
+      new AppError(
+        'This activation link has expired. Please request a new activation email from your administrator.',
+        400,
+        { code: 'ACTIVATION_TOKEN_EXPIRED' }
+      )
+    )
+  }
+
+  user.status = 'active'
+  user.emailVerified = true
+  user.activationToken = undefined
+  user.activationExpires = undefined
+
+  if (isDbConnected() && typeof user.save === 'function') {
+    await user.save({ validateBeforeSave: false })
+  }
+
+  if (user.clientId) {
+    if (isDbConnected()) {
+      await Client.updateOne(
+        { customId: user.clientId, status: 'pending' },
+        { $set: { status: 'active' } }
+      )
+    } else {
+      const targetClient = store.clients.find(
+        (c) => (c.customId === user.clientId || c.id === user.clientId) && c.status === 'pending'
+      )
+      if (targetClient) targetClient.status = 'active'
+    }
+    clearClientsCache()
+  }
+
+  return sendSuccess(
+    res,
+    {
+      activated: true,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+    },
+    'Your account has been activated successfully. You can now sign in.'
   )
 })

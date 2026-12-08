@@ -186,6 +186,7 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
       user.userType = userType
       user.clientId = targetClientId
       user.status = 'active'
+      user.emailVerified = true
       user.mustChangePassword = false
       await user.save()
     } else {
@@ -198,6 +199,7 @@ export const acceptInvitation = asyncHandler(async (req, res, next) => {
         permission: isSuperAdminRole ? PERMISSIONS.FULL_ACCESS : PERMISSIONS.LIMITED_ACCESS,
         clientId: targetClientId,
         status: 'active',
+        emailVerified: true,
         mustChangePassword: false,
       })
     }
