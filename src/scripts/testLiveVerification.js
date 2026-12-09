@@ -137,7 +137,7 @@ async function runLiveVerificationTests() {
 <body>
   <h1>Welcome to our blog</h1>
   <div id="deotech-blog-feed" data-client-id="test-client-verify" data-base-path="/blog"></div>
-  <script src="https://cms-backend-3fdr.onrender.com/embed/v1/blog.js" async></script>
+  <script src="https://api.hostyourblog.in/embed/v1/blog.js" async></script>
 </body>
 </html>`)
     } else if (serverMode === 'missing-container') {
@@ -146,7 +146,7 @@ async function runLiveVerificationTests() {
 <head><title>Missing Container</title></head>
 <body>
   <h1>Welcome to our blog</h1>
-  <script src="https://cms-backend-3fdr.onrender.com/embed/v1/blog.js" async></script>
+  <script src="https://api.hostyourblog.in/embed/v1/blog.js" async></script>
 </body>
 </html>`)
     } else if (serverMode === 'missing-script') {
@@ -428,7 +428,7 @@ async function runLiveVerificationTests() {
   const liveSites = [
     { name: 'Deotech Solutions', url: 'https://deotechsolutions.com/blog' },
     { name: 'Workleisure', url: 'https://workleisure.in/blog' },
-    { name: 'CMS Web Portal', url: 'https://cms-frontend-wgwj.onrender.com/blog' },
+    { name: 'CMS Web Portal', url: 'https://hostyourblog.in/blog' },
   ]
 
   for (const site of liveSites) {

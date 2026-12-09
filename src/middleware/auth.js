@@ -81,12 +81,33 @@ export const verifyToken = async (req, res, next) => {
       )
     }
 
+    if (currentUser.status === 'inactive' || currentUser.status === 'deleted') {
+      return next(
+        new AppError(
+          'Your account has been deactivated or deleted. Please contact your administrator.',
+          401,
+          { code: 'ACCOUNT_INACTIVE' }
+        )
+      )
+    }
+
     if (currentUser.status !== 'active' || currentUser.emailVerified === false) {
       return next(
         new AppError(
           'Your account is not activated yet. Please click the activation link sent to your email.',
           403,
           { code: 'ACCOUNT_NOT_ACTIVATED' }
+        )
+      )
+    }
+
+    const clientActiveCheck = await ensureUserClientActive(currentUser)
+    if (!clientActiveCheck.ok) {
+      return next(
+        new AppError(
+          clientActiveCheck.message,
+          401,
+          { code: 'CLIENT_ACCOUNT_DELETED' }
         )
       )
     }
@@ -236,6 +257,47 @@ export const isGlobalAdminUser = (user) => {
     return true
   }
   return Boolean(!user.clientId && (user.role === 'Admin' || user.userType === 'Admin'))
+}
+
+/**
+ * Verifies that a non-global user's assigned client has not been deleted or deactivated.
+ * - If DB is connected and the assigned client document no longer exists -> rejected.
+ * - If the assigned client exists with status === 'inactive' or onboarding.isDeleted === true -> rejected.
+ */
+export const ensureUserClientActive = async (user) => {
+  if (!user || isGlobalAdminUser(user)) return { ok: true }
+  const userClientId = String(user.clientId || '').trim()
+  if (!userClientId) return { ok: true }
+
+  if (isDbConnected()) {
+    const query = [{ customId: userClientId }]
+    if (/^[0-9a-fA-F]{24}$/.test(userClientId)) query.push({ _id: userClientId })
+    const client = await Client.findOne({ $or: query }).select('status onboarding').lean()
+    if (!client) {
+      return {
+        ok: false,
+        message: 'Your organization/website has been deleted. Please contact your administrator.',
+      }
+    }
+    if (client.status === 'inactive' || client.onboarding?.isDeleted === true) {
+      return {
+        ok: false,
+        message: 'Your organization/website has been deactivated or deleted. Please contact your administrator.',
+      }
+    }
+    return { ok: true }
+  }
+
+  const memClient = store.clients.find(
+    (c) => c.customId === userClientId || c.id === userClientId || String(c._id) === userClientId
+  )
+  if (memClient && (memClient.status === 'inactive' || memClient.onboarding?.isDeleted === true)) {
+    return {
+      ok: false,
+      message: 'Your organization/website has been deactivated or deleted. Please contact your administrator.',
+    }
+  }
+  return { ok: true }
 }
 
 /**

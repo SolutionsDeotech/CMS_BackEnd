@@ -12,6 +12,7 @@ import { isDbConnected } from '../config/db.js'
 import { PERMISSIONS } from '../config/constants.js'
 import magicAuthService from '../services/magicAuthService.js'
 import { clearClientsCache } from './clientsController.js'
+import { ensureUserClientActive } from '../middleware/auth.js'
 import {
   sendPasswordResetOtpEmail,
   sendPasswordResetSuccessEmail,
@@ -137,6 +138,16 @@ export const adminLogin = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
+  if (user.status === 'inactive' || user.status === 'deleted') {
+    return next(
+      new AppError(
+        'Your account has been deactivated or deleted. Please contact your administrator.',
+        401,
+        { code: 'ACCOUNT_INACTIVE' }
+      )
+    )
+  }
+
   if (user.status !== 'active' || user.emailVerified === false) {
     return next(
       new AppError(
@@ -145,6 +156,11 @@ export const adminLogin = asyncHandler(async (req, res, next) => {
         { code: 'ACCOUNT_NOT_ACTIVATED' }
       )
     )
+  }
+
+  const clientCheck = await ensureUserClientActive(user)
+  if (!clientCheck.ok) {
+    return next(new AppError(clientCheck.message, 401, { code: 'CLIENT_ACCOUNT_DELETED' }))
   }
 
   let isMatch = false
@@ -206,6 +222,16 @@ export const userLogin = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
+  if (user.status === 'inactive' || user.status === 'deleted') {
+    return next(
+      new AppError(
+        'Your account has been deactivated or deleted. Please contact your administrator.',
+        401,
+        { code: 'ACCOUNT_INACTIVE' }
+      )
+    )
+  }
+
   if (user.status !== 'active' || user.emailVerified === false) {
     return next(
       new AppError(
@@ -214,6 +240,11 @@ export const userLogin = asyncHandler(async (req, res, next) => {
         { code: 'ACCOUNT_NOT_ACTIVATED' }
       )
     )
+  }
+
+  const clientCheck = await ensureUserClientActive(user)
+  if (!clientCheck.ok) {
+    return next(new AppError(clientCheck.message, 401, { code: 'CLIENT_ACCOUNT_DELETED' }))
   }
 
   let isMatch = false
@@ -288,6 +319,16 @@ export const login = asyncHandler(async (req, res, next) => {
     return next(new AppError('Invalid email or password credentials', 401))
   }
 
+  if (user.status === 'inactive' || user.status === 'deleted') {
+    return next(
+      new AppError(
+        'Your account has been deactivated or deleted. Please contact your administrator.',
+        401,
+        { code: 'ACCOUNT_INACTIVE' }
+      )
+    )
+  }
+
   if (user.status !== 'active' || user.emailVerified === false) {
     return next(
       new AppError(
@@ -296,6 +337,11 @@ export const login = asyncHandler(async (req, res, next) => {
         { code: 'ACCOUNT_NOT_ACTIVATED' }
       )
     )
+  }
+
+  const clientCheck = await ensureUserClientActive(user)
+  if (!clientCheck.ok) {
+    return next(new AppError(clientCheck.message, 401, { code: 'CLIENT_ACCOUNT_DELETED' }))
   }
 
   let isMatch = false

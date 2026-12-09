@@ -119,10 +119,12 @@ app.use(compression())
 // CORS configuration: Safe multi-origin and client-domain support without wildcard *
 const staticAllowedOrigins = new Set([
   ...parseOrigins(process.env.FRONTEND_URL),
+  ...parseOrigins(process.env.PUBLIC_FRONTEND_URL),
+  ...parseOrigins(process.env.BACKEND_URL),
   ...parseOrigins(process.env.ALLOWED_ORIGINS),
   ...parseOrigins(process.env.CLIENT_DOMAINS),
-  'https://cms-frontend-wgwj.onrender.com',
-  'https://cms-backend-3fdr.onrender.com',
+  'https://hostyourblog.in',
+  'https://www.hostyourblog.in',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:3000',
@@ -137,10 +139,7 @@ async function isOriginAllowed(origin) {
   // 1. Configured origins whitelist (FRONTEND_URL, ALLOWED_ORIGINS, CLIENT_DOMAINS)
   if (staticAllowedOrigins.has(normalizedOrigin)) return true
 
-  // 2. Allow Render cloud deployments
-  if (normalizedOrigin.endsWith('.onrender.com')) return true
-
-  // 3. Local development origins
+  // 2. Local development origins
   if (process.env.NODE_ENV !== 'production') {
     if (normalizedOrigin.startsWith('http://localhost:') || normalizedOrigin.startsWith('http://127.0.0.1:')) {
       return true

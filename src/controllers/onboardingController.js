@@ -98,6 +98,7 @@ const loadOnboardingWebsites = async () => {
     try {
       const realClients = await Client.find({}).lean()
       for (const client of realClients) {
+        if (client.onboarding?.isDeleted === true || client.status === 'inactive') continue
         const id = client.customId || String(client._id)
         const domain = normalizeHostDomain(client.websiteUrl)
 
@@ -512,10 +513,14 @@ export const createOnboardingWebsite = asyncHandler(async (req, res, next) => {
   const { name, url, domain, industry, pathType = 'subdirectory' } = req.body
   if (!name || !url) return next(new AppError('Please provide website name and URL', 400))
 
-  const cleanDomain = (domain || url.replace(/^https?:\/\//i, '').split('/')[0]).toLowerCase()
+  const normalizedUrl = /^https?:\/\//i.test(url.trim()) ? url.trim().replace(/\/+$/, '') : `https://${url.trim().replace(/\/+$/, '')}`
+  const cleanDomain = normalizeHostDomain(domain || normalizedUrl)
   if (isDbConnected()) {
     const existing = await Client.findOne({
+      status: { $ne: 'inactive' },
+      'onboarding.isDeleted': { $ne: true },
       $or: [
+        { websiteUrl: normalizedUrl },
         { websiteUrl: url },
         { websiteUrl: new RegExp(`^https?:\\/\\/(www\\.)?${cleanDomain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\/|$)`, 'i') },
       ],
@@ -701,28 +706,34 @@ export const updateOnboardingWebsite = asyncHandler(async (req, res, next) => {
   return sendSuccess(res, site, 'Onboarding progress saved successfully')
 })
 
-// Delete website from onboarding hub
+// Soft-delete website from onboarding hub (never deletes Client Admin user accounts)
 export const deleteOnboardingWebsite = asyncHandler(async (req, res, next) => {
   const { id } = req.params
   if (req.user && !isGlobalAdminUser(req.user) && !(await isClientAuthorizedForUser(req.user, id))) {
     return next(new AppError('Forbidden: You are not authorized to delete this website.', 403))
   }
   const websites = await loadOnboardingWebsites()
-  const site = websites[id]
   if (websites[id]) {
     delete websites[id]
     await saveBlogSetupSetting('onboarding-websites', 'global', websites)
   }
+  const deletedAt = new Date().toISOString()
   if (isDbConnected()) {
     const query = [{ customId: id }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    if (site?.url) query.push({ websiteUrl: site.url })
-    if (site?.name) query.push({ websiteName: site.name })
-    await Client.deleteMany({ $or: query })
+    await Client.findOneAndUpdate(
+      { $or: query },
+      { $set: { status: 'inactive', 'onboarding.isDeleted': true, 'onboarding.deletedAt': deletedAt } }
+    )
+  } else {
+    const target = store.clients.find((c) => c.id === id || c.customId === id)
+    if (target) {
+      target.status = 'inactive'
+      target.onboarding = { ...(target.onboarding || {}), isDeleted: true, deletedAt }
+    }
   }
-  store.clients = store.clients.filter((c) => c.id !== id && c.customId !== id)
   clearClientsCache()
-  return sendSuccess(res, null, 'Website removed from onboarding successfully')
+  return sendSuccess(res, null, 'Website deactivated and removed from active onboarding')
 })
 
 // Probe reachability of a website domain live with HTTP/TLS validation

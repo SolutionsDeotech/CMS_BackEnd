@@ -557,14 +557,20 @@ export const deleteClient = asyncHandler(async (req, res, next) => {
     return next(new AppError('Forbidden: You are not authorized to delete another client.', 403))
   }
 
+  const deletedAt = new Date().toISOString()
+
   if (isDbConnected()) {
     const query = [{ customId: id }]
     if (id.match(/^[0-9a-fA-F]{24}$/)) query.unshift({ _id: id })
-    const deleted = await Client.findOneAndDelete({ $or: query })
+    const deleted = await Client.findOneAndUpdate(
+      { $or: query },
+      { $set: { status: 'inactive', 'onboarding.isDeleted': true, 'onboarding.deletedAt': deletedAt } },
+      { new: true }
+    )
     if (!deleted) return next(new AppError('Client not found', 404))
 
     const targetId = deleted.customId || id
-    // Synchronize and remove from onboarding settings in blogsetupsettings
+    // Remove from active onboarding settings without deleting Client Admin user accounts
     const websites = await getBlogSetupSetting('onboarding-websites', 'global', {})
     if (websites[targetId] || websites[id]) {
       delete websites[targetId]
@@ -572,20 +578,25 @@ export const deleteClient = asyncHandler(async (req, res, next) => {
       await saveBlogSetupSetting('onboarding-websites', 'global', websites)
     }
 
-    // Unassign users mapped to this deleted client
-    await User.updateMany({ clientId: { $in: [targetId, id] } }, { $set: { clientId: '' } })
-
-    store.clients = store.clients.filter((c) => c.id !== targetId && c.customId !== targetId && c.id !== id && c.customId !== id)
+    const memClient = store.clients.find((c) => c.id === targetId || c.customId === targetId || c.id === id || c.customId === id)
+    if (memClient) {
+      memClient.status = 'inactive'
+      memClient.onboarding = { ...(memClient.onboarding || {}), isDeleted: true, deletedAt }
+    }
     clearClientsCache()
-    return sendSuccess(res, null, 'Client removed successfully')
+    return sendSuccess(res, normalizeClient(deleted), 'Website deactivated successfully')
   }
 
   if (process.env.NODE_ENV === 'production') {
     return next(new AppError('Database service is unavailable', 503))
   }
 
-  const initialLen = store.clients.length
-  store.clients = store.clients.filter((c) => c.id !== id && c.customId !== id)
+  const memClient = store.clients.find((c) => c.id === id || c.customId === id)
+  if (!memClient) {
+    return next(new AppError('Client not found', 404))
+  }
+  memClient.status = 'inactive'
+  memClient.onboarding = { ...(memClient.onboarding || {}), isDeleted: true, deletedAt }
 
   const websites = await getBlogSetupSetting('onboarding-websites', 'global', {})
   if (websites[id]) {
@@ -593,10 +604,8 @@ export const deleteClient = asyncHandler(async (req, res, next) => {
     await saveBlogSetupSetting('onboarding-websites', 'global', websites)
   }
 
-  if (store.clients.length === initialLen) {
-    return next(new AppError('Client not found', 404))
-  }
-  return sendSuccess(res, null, 'Client removed successfully')
+  clearClientsCache()
+  return sendSuccess(res, normalizeClient(memClient), 'Website deactivated successfully')
 })
 
 function hslToHex(h, s, l) {

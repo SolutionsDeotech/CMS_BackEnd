@@ -75,7 +75,7 @@ async function runPhase2Tests() {
   const sandbox = {
     document: {
       currentScript: {
-        src: 'https://cms-backend-3fdr.onrender.com/embed/v1/blog.js?client=site-script-default&basePath=/script-blog',
+        src: 'https://api.hostyourblog.in/embed/v1/blog.js?client=site-script-default&basePath=/script-blog',
         getAttribute(attr) {
           if (attr === 'data-client-id') return 'site-script-default'
           if (attr === 'data-base-path') return '/script-blog'

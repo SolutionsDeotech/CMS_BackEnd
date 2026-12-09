@@ -239,7 +239,7 @@ export async function safeFetchHtml(initialUrl, options = {}) {
       const response = await fetch(currentUrl, {
         method: 'GET',
         headers: {
-          'User-Agent': 'Deotech-CMS-Verification-Bot/1.0 (+https://cms-backend-3fdr.onrender.com)',
+          'User-Agent': `Deotech-CMS-Verification-Bot/1.0${process.env.BACKEND_URL ? ` (+${process.env.BACKEND_URL})` : ''}`,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.5',
         },

@@ -15,7 +15,7 @@ import {
   sendWriterInvitationEmail,
   getPrimaryFrontendUrl,
 } from '../services/emailService.js'
-import { isGlobalAdminUser, resolveAuthorizedTargetClientId } from '../middleware/auth.js'
+import { isGlobalAdminUser, resolveAuthorizedTargetClientId, clearUserCache } from '../middleware/auth.js'
 
 // In-memory configurations for Blog Home & Widgets
 const defaultHomeSettings = {
@@ -880,6 +880,11 @@ export const deleteWriter = asyncHandler(async (req, res, next) => {
   if (!isGlobalAdmin && currentUser?.clientId && target.clientId !== currentUser.clientId) {
     return next(new AppError('Tenant Isolation: You cannot delete users belonging to another tenant.', 403))
   }
+
+  clearUserCache(target._id)
+  if (target.id) clearUserCache(target.id)
+  if (target.customId) clearUserCache(target.customId)
+  if (target.email) clearUserCache(target.email.toLowerCase())
 
   if (isDbConnected()) {
     await User.findByIdAndDelete(target._id)

@@ -47,7 +47,7 @@ export function resolveMediaUrl(url, req) {
   }
 
   // If absolute external https URL (e.g. unsplash, cdn), leave it
-  if (url.startsWith('https://') && !url.includes('cms-backend-3fdr.onrender.com')) {
+  if (url.startsWith('https://')) {
     return url
   }
 

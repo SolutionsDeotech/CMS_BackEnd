@@ -660,8 +660,8 @@ export function isLocalhostUrl(urlStr) {
 /**
  * Standard live production fallback URL for the CMS Frontend & Backend
  */
-export const PRODUCTION_FRONTEND_URL = 'https://cms-frontend-wgwj.onrender.com'
-export const PRODUCTION_BACKEND_URL = 'https://cms-backend-3fdr.onrender.com'
+export const PRODUCTION_FRONTEND_URL = (process.env.PUBLIC_FRONTEND_URL || process.env.FRONTEND_URL?.split(',')[0]?.trim() || 'https://hostyourblog.in').replace(/\/+$/, '')
+export const PRODUCTION_BACKEND_URL = (process.env.BACKEND_URL || '').replace(/\/+$/, '')
 
 /**
  * Ensures a URL is publicly accessible over the internet.
