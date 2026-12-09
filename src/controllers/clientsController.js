@@ -412,16 +412,40 @@ export const createClient = asyncHandler(async (req, res, next) => {
         }).catch((err) => console.error('Failed to send admin activation email:', err))
       } else if (
         !existingUser.isPrimaryAdmin &&
-        !['Super Admin', 'SuperAdmin'].includes(existingUser.role) &&
-        !existingUser.clientId
+        !['Super Admin', 'SuperAdmin'].includes(existingUser.role)
       ) {
-        existingUser.clientId = customId
-        existingUser.role = 'OwnerAdmin'
-        existingUser.userType = 'Admin'
-        if (adminPassword) {
-          existingUser.password = adminPassword
+        let canReassignUser = !existingUser.clientId || existingUser.status === 'pending_invite'
+        if (!canReassignUser && existingUser.clientId) {
+          const prevClient = await Client.findOne({
+            $or: [
+              { customId: existingUser.clientId },
+              ...(/^[0-9a-fA-F]{24}$/.test(String(existingUser.clientId)) ? [{ _id: existingUser.clientId }] : []),
+            ],
+          }).select('status onboarding').lean()
+          if (!prevClient || prevClient.onboarding?.isDeleted === true || prevClient.status === 'inactive') {
+            canReassignUser = true
+          }
         }
-        await existingUser.save()
+        if (canReassignUser) {
+          existingUser.clientId = customId
+          existingUser.role = 'OwnerAdmin'
+          existingUser.userType = 'Admin'
+          existingUser.status = 'pending_invite'
+          existingUser.emailVerified = false
+          existingUser.activationToken = hashedActivationToken
+          existingUser.activationExpires = activationExpires
+          if (adminPassword) {
+            existingUser.password = adminPassword
+          }
+          await existingUser.save()
+          sendAccountActivationEmail({
+            email: adminEmail,
+            name: adminName,
+            role: 'Client Admin',
+            clientName: websiteName,
+            activationUrl,
+          }).catch((err) => console.error('Failed to send admin activation email:', err))
+        }
       }
     }
 
