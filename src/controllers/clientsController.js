@@ -176,7 +176,7 @@ export const getClients = asyncHandler(async (req, res, next) => {
       return sendSuccess(res, cached.data, 'Clients retrieved successfully')
     }
 
-    const filter = {}
+    const filter = req.query.includeDeleted === 'true' ? {} : { 'onboarding.isDeleted': { $ne: true } }
     if (!isGlobal) {
       const objectIds = authorizedIds.filter((cid) => /^[0-9a-fA-F]{24}$/.test(cid))
       const tenantMatch = [{ customId: { $in: authorizedIds } }]
@@ -269,6 +269,7 @@ export const getClients = asyncHandler(async (req, res, next) => {
   }
 
   let clients = store.clients.filter((c) => {
+    if (req.query.includeDeleted !== 'true' && c.onboarding?.isDeleted === true) return false
     if (!isGlobal && !authorizedIds.includes(String(c.customId || '')) && !authorizedIds.includes(String(c.id || ''))) return false
     if (industry && industry !== 'All Industries' && c.industry !== industry) return false
     if (status && status !== 'all' && c.status !== status) return false
@@ -409,7 +410,11 @@ export const createClient = asyncHandler(async (req, res, next) => {
           clientName: websiteName,
           activationUrl,
         }).catch((err) => console.error('Failed to send admin activation email:', err))
-      } else {
+      } else if (
+        !existingUser.isPrimaryAdmin &&
+        !['Super Admin', 'SuperAdmin'].includes(existingUser.role) &&
+        !existingUser.clientId
+      ) {
         existingUser.clientId = customId
         existingUser.role = 'OwnerAdmin'
         existingUser.userType = 'Admin'
@@ -707,7 +712,7 @@ function cleanFontName(fontStr) {
     const rawName = varMatch[1].replace(/[-_]/g, ' ').replace(/\b\w/g, (l) => l.toUpperCase())
     if (
       !GENERIC_FONTS.has(rawName.toLowerCase()) &&
-      !['Sans', 'Serif', 'Mono', 'Body', 'Heading', 'Base', 'Default'].includes(rawName)
+      !['Sans', 'Serif', 'Mono', 'Body', 'Heading', 'Base', 'Default', 'Display'].includes(rawName)
     ) {
       return rawName
     }
@@ -729,13 +734,10 @@ export async function scanThemeFromUrl(url, client = null) {
     normalizedUrl = `https://${normalizedUrl}`
   }
 
-  const isWorkLeisureSite =
-    normalizedUrl.toLowerCase().includes('workleisure') ||
-    client?.websiteName?.toLowerCase().includes('workleisure') ||
-    client?.websiteUrl?.toLowerCase().includes('workleisure')
-
   let extractedPrimary = ''
   let extractedSecondary = ''
+  let extractedHeaderBg = ''
+  let explicitMetaThemeColor = ''
   let extractedHeadingFont = ''
   let extractedBodyFont = ''
   let extractedButtonRadius = ''
@@ -743,12 +745,20 @@ export async function scanThemeFromUrl(url, client = null) {
   let extractedButtonStyle = 'filled'
   let confidence = '92% (High Confidence)'
 
+  const TAILWIND_UTILITY_HEXES = new Set([
+    '#3b82f6', '#2563eb', '#1d4ed8', '#60a5fa',
+    '#ef4444', '#dc2626', '#10b981', '#059669',
+    '#f59e0b', '#d97706', '#6366f1', '#4f46e5',
+    '#8b5cf6', '#ec4899', '#14b8a6', '#06b6d4',
+  ])
+
   const colorScores = new Map()
-  const addScore = (hex, weight) => {
+  const addScore = (hex, weight, { isGenericScan = false } = {}) => {
     if (!hex || !isVibrantBrandColor(hex)) return
     const p = getColorProperties(hex)
     const satWeight = 0.6 + (p ? p.saturation * 1.4 : 1)
-    const finalWeight = weight * satWeight
+    const utilityPenalty = isGenericScan && TAILWIND_UTILITY_HEXES.has(hex.toLowerCase()) ? 0.2 : 1
+    const finalWeight = weight * satWeight * utilityPenalty
     colorScores.set(hex, (colorScores.get(hex) || 0) + finalWeight)
   }
 
@@ -776,7 +786,10 @@ export async function scanThemeFromUrl(url, client = null) {
       ]
       for (const m of metaThemeMatches) {
         const hex = normalizeColor(m[1])
-        if (hex) addScore(hex, 150)
+        if (hex && hex !== '#ffffff' && hex !== '#000000') {
+          if (!explicitMetaThemeColor) explicitMetaThemeColor = hex
+          addScore(hex, 150)
+        }
       }
 
       // 2. Discover linked external stylesheets
@@ -840,17 +853,17 @@ export async function scanThemeFromUrl(url, client = null) {
       const hexMatches = allCssAndHtml.match(/#[0-9a-fA-F]{6}\b/gi) || []
       for (const h of hexMatches) {
         const hex = normalizeColor(h)
-        if (hex) addScore(hex, 1)
+        if (hex) addScore(hex, 1, { isGenericScan: true })
       }
       const rgbMatches = allCssAndHtml.match(/rgba?\(\s*\d+(?:[,\s]+)\d+(?:[,\s]+)\d+[^)]*\)/gi) || []
       for (const r of rgbMatches) {
         const hex = normalizeColor(r)
-        if (hex) addScore(hex, 2)
+        if (hex) addScore(hex, 2, { isGenericScan: true })
       }
       const hslMatches = allCssAndHtml.match(/hsla?\(\s*\d+(?:deg)?(?:[,\s]+)\d+%?(?:[,\s]+)\d+[^)]*\)/gi) || []
       for (const hl of hslMatches) {
         const hex = normalizeColor(hl)
-        if (hex) addScore(hex, 2)
+        if (hex) addScore(hex, 2, { isGenericScan: true })
       }
 
       // Sort scored colors
@@ -861,6 +874,13 @@ export async function scanThemeFromUrl(url, client = null) {
 
         const second = sortedScored.find(([c]) => colorDistance(c, extractedPrimary) > 40)
         if (second) extractedSecondary = second[0]
+      }
+      if (explicitMetaThemeColor) {
+        extractedHeaderBg = explicitMetaThemeColor
+        if (!extractedPrimary) extractedPrimary = explicitMetaThemeColor
+        if (!extractedSecondary && colorDistance(explicitMetaThemeColor, extractedPrimary) > 40) {
+          extractedSecondary = explicitMetaThemeColor
+        }
       }
 
       // 7. Typography Detection
@@ -939,18 +959,7 @@ export async function scanThemeFromUrl(url, client = null) {
     // Graceful fallback on network timeout or sandbox restrictions
   }
 
-  // WorkLeisure verified tenant brand identity profile
-  if (isWorkLeisureSite) {
-    if (!extractedPrimary) extractedPrimary = '#0d9488'
-    if (!extractedSecondary) extractedSecondary = '#0f766e'
-    if (!extractedHeadingFont) extractedHeadingFont = 'Inter'
-    if (!extractedBodyFont) extractedBodyFont = 'Inter'
-    if (!extractedButtonRadius) extractedButtonRadius = '9999px'
-    if (!extractedCardRadius) extractedCardRadius = '16px'
-    confidence = '99% (WorkLeisure Verified Brand Identity)'
-  }
-
-  // Verified client existing theme fallback if detection yielded no primary
+  // Verified client existing theme fallback if live scan yielded no primary
   if (!extractedPrimary && client?.theme?.primaryColor && client.theme.primaryColor.toLowerCase() !== '#6b0d0d') {
     extractedPrimary = client.theme.primaryColor
     extractedSecondary = client.theme.secondaryColor || extractedSecondary
@@ -960,35 +969,26 @@ export async function scanThemeFromUrl(url, client = null) {
     confidence = '95% (Client Configured Theme Baseline)'
   }
 
-  // Fallback to domain-derived brand color if not extracted
+  // Clean neutral slate fallback only when target site blocks auto-scan / has no extractable colors
+  let themeSource = 'Automated Brand Scanner'
   if (!extractedPrimary) {
-    let hash = 0
-    for (let i = 0; i < normalizedUrl.length; i++) {
-      hash = (hash << 5) - hash + normalizedUrl.charCodeAt(i)
-      hash |= 0
-    }
-    const brandPalettes = [
-      { primary: '#0d9488', secondary: '#0f766e', accent: '#f59e0b' },
-      { primary: '#2563eb', secondary: '#1e40af', accent: '#38bdf8' },
-      { primary: '#7c3aed', secondary: '#5b21b6', accent: '#f43f5e' },
-      { primary: '#ea580c', secondary: '#9a3412', accent: '#10b981' },
-      { primary: '#059669', secondary: '#065f46', accent: '#eab308' },
-    ]
-    const selected = brandPalettes[Math.abs(hash) % brandPalettes.length]
-    extractedPrimary = selected.primary
-    extractedSecondary = selected.secondary
+    extractedPrimary = '#1e293b'
+    extractedSecondary = '#475569'
+    confidence = 'Neutral Baseline (Auto-scan unavailable)'
+    themeSource = 'Neutral Baseline'
   }
 
   const primaryColor = extractedPrimary
-  const secondaryColor = extractedSecondary || '#0f766e'
-  const accentColor = extractedSecondary || '#f59e0b'
+  const secondaryColor = extractedSecondary || primaryColor
+  const accentColor = extractedSecondary || primaryColor
+  const headerBg = extractedHeaderBg || primaryColor
   const bodyBg = '#f8fafc'
   const surfaceColor = '#ffffff'
   const textColor = '#0f172a'
   const mutedColor = '#64748b'
   const linkColor = primaryColor
-  const linkHoverColor = '#0f766e'
-  const headingFont = extractedHeadingFont || 'Outfit'
+  const linkHoverColor = secondaryColor
+  const headingFont = extractedHeadingFont || extractedBodyFont || 'Outfit'
   const fontFamily = extractedBodyFont || 'Inter'
   const buttonRadius = extractedButtonRadius || '9999px'
   const buttonStyle = (extractedButtonStyle === 'outline' ? 'outlined' : extractedButtonStyle) || 'filled'
@@ -1003,7 +1003,7 @@ export async function scanThemeFromUrl(url, client = null) {
     accentColor,
     bodyBg,
     surfaceColor,
-    headerBg: primaryColor,
+    headerBg,
     headerTextColor: '#ffffff',
     textColor,
     mutedColor,
@@ -1016,7 +1016,7 @@ export async function scanThemeFromUrl(url, client = null) {
     cardRadius,
     cardStyle,
     confidenceScore: confidence,
-    source: 'Automated Brand Scanner',
+    source: themeSource,
     scannedAt: new Date().toISOString(),
     detectedAt: new Date().toISOString(),
   }

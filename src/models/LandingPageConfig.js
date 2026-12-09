@@ -16,6 +16,15 @@ const landingPageConfigSchema = new mongoose.Schema(
       signInText: { type: String, default: 'Sign In' },
       freeTrialText: { type: String, default: 'Start Free Trial' },
       dashboardText: { type: String, default: 'Dashboard' },
+      navLinks: {
+        type: [
+          {
+            label: { type: String, default: '' },
+            href: { type: String, default: '#' },
+          },
+        ],
+        default: undefined,
+      },
     },
     announcement: {
       enabled: { type: Boolean, default: true },
@@ -56,6 +65,14 @@ const landingPageConfigSchema = new mongoose.Schema(
       docsCtaText: { type: String, default: 'Swagger Docs' },
       docsCtaLink: { type: String, default: '/api-docs' },
       heroImageUrl: { type: String, default: '' },
+    },
+    heroPreview: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
+    },
+    architectureTabs: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
     },
     trustBadges: [
       {
@@ -182,6 +199,10 @@ const landingPageConfigSchema = new mongoose.Schema(
         default:
           'The enterprise headless & reverse-proxy CMS engineered for zero data loss, guaranteed transactional outbox delivery, and sleep-proof automated scheduled publishing.',
       },
+      productLinks: { type: mongoose.Schema.Types.Mixed, default: undefined },
+      developerLinks: { type: mongoose.Schema.Types.Mixed, default: undefined },
+      accountLinks: { type: mongoose.Schema.Types.Mixed, default: undefined },
+      legalItems: { type: mongoose.Schema.Types.Mixed, default: undefined },
     },
     updatedBy: { type: String, default: 'SuperAdmin' },
   },

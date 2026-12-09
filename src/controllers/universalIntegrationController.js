@@ -23,6 +23,7 @@ export const getEmbedScript = asyncHandler(async (req, res) => {
   res.setHeader('Cache-Control', 'public, max-age=300')
   res.setHeader('Access-Control-Allow-Origin', '*')
 
+  const resolvedHost = req ? (typeof req.get === 'function' ? req.get('host') : req.headers?.host || 'localhost') : ''
   const scriptContent = `/**
  * Deotech CMS - Universal Blog Embed Component v2.0
  * Compatible with any website: WordPress, Shopify, Webflow, PHP, .NET, Node.js, static HTML
@@ -30,7 +31,7 @@ export const getEmbedScript = asyncHandler(async (req, res) => {
 (function() {
   'use strict';
 
-  var API_BASE = '${(process.env.BACKEND_URL || (req ? `${req.protocol}://${req.get('host')}` : '')).replace(/\/+$/, '')}/api/v1';
+  var API_BASE = '${(process.env.BACKEND_URL || (req ? `${req.protocol || 'http'}://${resolvedHost}` : '')).replace(/\/+$/, '')}/api/v1';
 
   // Synchronous capture of currentScript at script evaluation time
   var currentScriptEl = document.currentScript;
@@ -1134,7 +1135,8 @@ export const getClientIntegration = asyncHandler(async (req, res, next) => {
   const { client, resolvedClientId } = await resolveAndAuthorizeClient(req, id)
 
   const domain = client.websiteUrl ? client.websiteUrl.replace(/^https?:\/\//i, '').replace(/\/.*$/, '') : 'Not configured'
-  const backendHost = (process.env.BACKEND_URL || (req ? `${req.protocol}://${req.get('host')}` : '')).replace(/\/+$/, '')
+  const resolvedHost = req ? (typeof req.get === 'function' ? req.get('host') : req.headers?.host || 'localhost') : ''
+  const backendHost = (process.env.BACKEND_URL || (req ? `${req.protocol || 'http'}://${resolvedHost}` : '')).replace(/\/+$/, '')
 
   const effectiveBlogPath = normalizeBlogPath(client.integrationSettings?.blogPath || client.blogPath || '/blog')
   const apachePath = effectiveBlogPath.replace(/^\/+/, '') || 'blog'

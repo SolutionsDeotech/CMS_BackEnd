@@ -91,7 +91,8 @@ export const verifyToken = async (req, res, next) => {
       )
     }
 
-    if (currentUser.status !== 'active' || currentUser.emailVerified === false) {
+    const isSuperAdminImpersonation = Boolean(decoded?.impersonatedBy)
+    if (!isSuperAdminImpersonation && (currentUser.status !== 'active' || currentUser.emailVerified === false)) {
       return next(
         new AppError(
           'Your account is not activated yet. Please click the activation link sent to your email.',
@@ -101,7 +102,22 @@ export const verifyToken = async (req, res, next) => {
       )
     }
 
-    const clientActiveCheck = await ensureUserClientActive(currentUser)
+    const baseUser = currentUser.toObject ? currentUser.toObject() : { ...currentUser }
+    const effectiveUser = isSuperAdminImpersonation
+      ? {
+          ...baseUser,
+          _id: baseUser._id || decoded.id,
+          id: baseUser.id || String(baseUser._id || decoded.id || ''),
+          isPrimaryAdmin: false,
+          role: decoded.role || 'Client Admin',
+          userType: decoded.userType || 'Admin',
+          clientId: decoded.clientId || baseUser.clientId || '',
+          isImpersonated: true,
+          impersonatedBy: decoded.impersonatedBy,
+        }
+      : currentUser
+
+    const clientActiveCheck = await ensureUserClientActive(effectiveUser)
     if (!clientActiveCheck.ok) {
       return next(
         new AppError(
@@ -112,7 +128,7 @@ export const verifyToken = async (req, res, next) => {
       )
     }
 
-    req.user = currentUser
+    req.user = effectiveUser
     next()
   } catch (err) {
     return next(new AppError('Invalid or expired token', 401))
