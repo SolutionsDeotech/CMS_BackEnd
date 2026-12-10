@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken'
 import AppError from '../utils/AppError.js'
 import store from '../services/store.js'
 import User from '../models/User.js'
+import Client from '../models/Client.js'
 import Role from '../models/Role.js'
 import { isDbConnected } from '../config/db.js'
 
@@ -80,7 +81,54 @@ export const verifyToken = async (req, res, next) => {
       )
     }
 
-    req.user = currentUser
+    if (currentUser.status === 'inactive' || currentUser.status === 'deleted') {
+      return next(
+        new AppError(
+          'Your account has been deactivated or deleted. Please contact your administrator.',
+          401,
+          { code: 'ACCOUNT_INACTIVE' }
+        )
+      )
+    }
+
+    const isSuperAdminImpersonation = Boolean(decoded?.impersonatedBy)
+    if (!isSuperAdminImpersonation && (currentUser.status !== 'active' || currentUser.emailVerified === false)) {
+      return next(
+        new AppError(
+          'Your account is not activated yet. Please click the activation link sent to your email.',
+          403,
+          { code: 'ACCOUNT_NOT_ACTIVATED' }
+        )
+      )
+    }
+
+    const baseUser = currentUser.toObject ? currentUser.toObject() : { ...currentUser }
+    const effectiveUser = isSuperAdminImpersonation
+      ? {
+          ...baseUser,
+          _id: baseUser._id || decoded.id,
+          id: baseUser.id || String(baseUser._id || decoded.id || ''),
+          isPrimaryAdmin: false,
+          role: decoded.role || 'Client Admin',
+          userType: decoded.userType || 'Admin',
+          clientId: decoded.clientId || baseUser.clientId || '',
+          isImpersonated: true,
+          impersonatedBy: decoded.impersonatedBy,
+        }
+      : currentUser
+
+    const clientActiveCheck = await ensureUserClientActive(effectiveUser)
+    if (!clientActiveCheck.ok) {
+      return next(
+        new AppError(
+          clientActiveCheck.message,
+          401,
+          { code: 'CLIENT_ACCOUNT_DELETED' }
+        )
+      )
+    }
+
+    req.user = effectiveUser
     next()
   } catch (err) {
     return next(new AppError('Invalid or expired token', 401))
@@ -227,6 +275,212 @@ export const isGlobalAdminUser = (user) => {
   return Boolean(!user.clientId && (user.role === 'Admin' || user.userType === 'Admin'))
 }
 
+/**
+ * Verifies that a non-global user's assigned client has not been deleted or deactivated.
+ * - If DB is connected and the assigned client document no longer exists -> rejected.
+ * - If the assigned client exists with status === 'inactive' or onboarding.isDeleted === true -> rejected.
+ */
+export const ensureUserClientActive = async (user) => {
+  if (!user || isGlobalAdminUser(user)) return { ok: true }
+  const userClientId = String(user.clientId || '').trim()
+  if (!userClientId) return { ok: true }
+
+  if (isDbConnected()) {
+    const query = [{ customId: userClientId }]
+    if (/^[0-9a-fA-F]{24}$/.test(userClientId)) query.push({ _id: userClientId })
+    const client = await Client.findOne({ $or: query }).select('status onboarding').lean()
+    if (!client) {
+      return {
+        ok: false,
+        message: 'Your organization/website has been deleted. Please contact your administrator.',
+      }
+    }
+    if (client.status === 'inactive' || client.onboarding?.isDeleted === true) {
+      return {
+        ok: false,
+        message: 'Your organization/website has been deactivated or deleted. Please contact your administrator.',
+      }
+    }
+    return { ok: true }
+  }
+
+  const memClient = store.clients.find(
+    (c) => c.customId === userClientId || c.id === userClientId || String(c._id) === userClientId
+  )
+  if (memClient && (memClient.status === 'inactive' || memClient.onboarding?.isDeleted === true)) {
+    return {
+      ok: false,
+      message: 'Your organization/website has been deactivated or deleted. Please contact your administrator.',
+    }
+  }
+  return { ok: true }
+}
+
+/**
+ * Dynamically resolves all client IDs (customId and Mongo _id strings) a user is authorized to access.
+ * Returns null for Global/Super Admin (unrestricted), or an array of authorized client ID strings.
+ * - Parent Client Admin (OwnerAdmin/Client Admin of a top-level client): own parent client + all its child clients.
+ * - Child Client Admin (assigned to a client that has parentClientId): own child client only.
+ * - Content Writer / operational roles: own assigned client only.
+ */
+export const getAuthorizedClientIds = async (user) => {
+  if (!user) return []
+  if (isGlobalAdminUser(user)) return null
+
+  const userClientId = String(user.clientId || '').trim()
+  if (!userClientId) return []
+
+  const role = user.role || user.userType
+  const isClientAdminRole = ['OwnerAdmin', 'Client Admin', 'Admin'].includes(role) && user.userType !== 'User'
+
+  if (!isClientAdminRole) {
+    return [userClientId]
+  }
+
+  const ids = new Set([userClientId])
+
+  if (isDbConnected()) {
+    const ownQuery = [{ customId: userClientId }]
+    if (/^[0-9a-fA-F]{24}$/.test(userClientId)) ownQuery.push({ _id: userClientId })
+    const ownClient = await Client.findOne({ $or: ownQuery }).select('_id customId parentClientId').lean()
+
+    if (ownClient) {
+      if (ownClient.customId) ids.add(String(ownClient.customId))
+      if (ownClient._id) ids.add(String(ownClient._id))
+
+      // Child client admins do NOT get sibling or parent access
+      if (ownClient.parentClientId) {
+        return Array.from(ids)
+      }
+
+      const parentMatches = [userClientId]
+      if (ownClient.customId) parentMatches.push(String(ownClient.customId))
+      if (ownClient._id) parentMatches.push(String(ownClient._id))
+
+      const children = await Client.find({ parentClientId: { $in: [...new Set(parentMatches)] } })
+        .select('_id customId')
+        .lean()
+      for (const child of children) {
+        if (child.customId) ids.add(String(child.customId))
+        if (child._id) ids.add(String(child._id))
+      }
+    }
+    return Array.from(ids)
+  }
+
+  const ownClient = store.clients.find((c) => c.customId === userClientId || c.id === userClientId || String(c._id) === userClientId)
+  if (ownClient) {
+    if (ownClient.customId) ids.add(String(ownClient.customId))
+    if (ownClient.id) ids.add(String(ownClient.id))
+    if (ownClient._id) ids.add(String(ownClient._id))
+    if (ownClient.parentClientId) {
+      return Array.from(ids)
+    }
+  }
+
+  const parentMatchSet = new Set(ids)
+  for (const c of store.clients) {
+    if (c.parentClientId && parentMatchSet.has(String(c.parentClientId))) {
+      if (c.customId) ids.add(String(c.customId))
+      if (c.id) ids.add(String(c.id))
+      if (c._id) ids.add(String(c._id))
+    }
+  }
+  return Array.from(ids)
+}
+
+export const isClientAuthorizedForUser = async (user, targetClientId) => {
+  if (!user) return false
+  if (isGlobalAdminUser(user)) return true
+  const target = String(targetClientId || '').trim()
+  if (!target) return false
+  const authorizedIds = await getAuthorizedClientIds(user)
+  return Array.isArray(authorizedIds) && authorizedIds.includes(target)
+}
+
+/**
+ * Resolves the target clientId for a request, allowing Parent Client Admins
+ * to target any of their authorized child clients while rejecting unauthorized IDs.
+ */
+export const resolveAuthorizedTargetClientId = async (user, requestedClientId = null) => {
+  const reqId = requestedClientId ? String(requestedClientId).trim() : ''
+  if (!user) {
+    return { allowed: true, clientId: reqId || null }
+  }
+  if (isGlobalAdminUser(user)) {
+    return {
+      allowed: true,
+      clientId: reqId === 'all' ? null : (reqId || user.clientId || null),
+    }
+  }
+  if (reqId && reqId !== 'all' && reqId !== 'global') {
+    const authorizedIds = await getAuthorizedClientIds(user)
+    if (authorizedIds.includes(reqId)) {
+      return { allowed: true, clientId: reqId }
+    }
+    return { allowed: false, clientId: null }
+  }
+  return { allowed: true, clientId: user.clientId || null }
+}
+
+async function enforceAgencyTenantScope(req, next) {
+  if (isGlobalAdminUser(req.user)) {
+    return next()
+  }
+
+  const authorizedIds = await getAuthorizedClientIds(req.user)
+  req.authorizedClientIds = authorizedIds
+
+  if (req.baseUrl?.endsWith('/clients') && req.params?.id) {
+    if (!authorizedIds.includes(String(req.params.id))) {
+      return next(new AppError('Forbidden: You are not authorized to access this client.', 403))
+    }
+  }
+
+  const requestedBodyClient = req.body?.clientId ? String(req.body.clientId).trim() : ''
+  const requestedQueryClient = req.query?.clientId ? String(req.query.clientId).trim() : ''
+
+  if (requestedBodyClient && requestedBodyClient !== 'global' && !authorizedIds.includes(requestedBodyClient)) {
+    return next(new AppError('Forbidden: You are not authorized to access this client.', 403))
+  }
+  if (requestedQueryClient && requestedQueryClient !== 'global' && !authorizedIds.includes(requestedQueryClient)) {
+    return next(new AppError('Forbidden: You are not authorized to access this client.', 403))
+  }
+
+  const userClient = req.user.clientId || ''
+  if (userClient) {
+    if (req.body && !requestedBodyClient) req.body.clientId = userClient
+    if (req.query && !requestedQueryClient) req.query.clientId = userClient
+  }
+
+  return next()
+}
+
+function enforceAgencyTenantScopeSyncOrAsync(req, next) {
+  if (isGlobalAdminUser(req.user)) {
+    return next()
+  }
+
+  const userClient = req.user.clientId || ''
+  const requestedBodyClient = req.body?.clientId ? String(req.body.clientId).trim() : ''
+  const requestedQueryClient = req.query?.clientId ? String(req.query.clientId).trim() : ''
+  const hasExplicitParamClient = Boolean(req.baseUrl?.endsWith('/clients') && req.params?.id)
+  const hasExplicitRequestedClient = Boolean(
+    (requestedBodyClient && requestedBodyClient !== 'global') ||
+    (requestedQueryClient && requestedQueryClient !== 'global')
+  )
+
+  if (!hasExplicitParamClient && !hasExplicitRequestedClient) {
+    if (userClient) {
+      if (req.body && !requestedBodyClient) req.body.clientId = userClient
+      if (req.query && !requestedQueryClient) req.query.clientId = userClient
+    }
+    return next()
+  }
+
+  enforceAgencyTenantScope(req, next).catch(next)
+}
+
 export const requireOwnerAdminOrAdmin = (req, res, next) => {
   if (!req.user) {
     return next(new AppError('Authentication required. Please sign in.', 401))
@@ -248,18 +502,7 @@ export const requireOwnerAdminOrAdmin = (req, res, next) => {
     )
   }
 
-  // Tenant Isolation enforcement: If not primary admin or global admin, safely force scope to user's assigned client
-  const isSuper = isGlobalAdminUser(req.user)
-
-  if (!isSuper) {
-    const userClient = req.user.clientId || ''
-    if (userClient) {
-      if (req.body) req.body.clientId = userClient
-      if (req.query) req.query.clientId = userClient
-    }
-  }
-
-  next()
+  return enforceAgencyTenantScopeSyncOrAsync(req, next)
 }
 
 /**
@@ -286,16 +529,7 @@ export const requireClientAdminOrHigher = (req, res, next) => {
     )
   }
 
-  // Tenant Isolation enforcement: If not primary admin, safely enforce own tenant scope
-  if (!isPrimaryAdmin) {
-    const userClient = req.user.clientId || ''
-    if (userClient) {
-      if (req.body) req.body.clientId = userClient
-      if (req.query) req.query.clientId = userClient
-    }
-  }
-
-  next()
+  return enforceAgencyTenantScopeSyncOrAsync(req, next)
 }
 
 /**

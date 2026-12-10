@@ -1,17 +1,18 @@
 import { Router } from 'express'
 import { swaggerDocument } from '../config/swaggerSpec.js'
+import { verifyToken, requireAdmin } from '../middleware/auth.js'
 
 export const swaggerRouter = Router()
 
-// Serve raw formatted OpenAPI JSON specification
-swaggerRouter.get('/openapi.json', (req, res) => {
+// Serve raw formatted OpenAPI JSON specification (SuperAdmin only)
+swaggerRouter.get('/openapi.json', verifyToken, requireAdmin, (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
   res.setHeader('Cache-Control', 'no-cache')
   res.send(JSON.stringify(swaggerDocument, null, 2))
 })
 
-// Serve interactive Swagger UI HTML directly with modern CDN assets & relaxed CSP
-swaggerRouter.get('/docs', (req, res) => {
+// Serve interactive Swagger UI HTML directly (SuperAdmin only)
+swaggerRouter.get('/docs', verifyToken, requireAdmin, (req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   res.setHeader(
     'Content-Security-Policy',

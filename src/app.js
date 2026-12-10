@@ -1,14 +1,12 @@
 import express from 'express'
 import path from 'path'
-import { fileURLToPath } from 'url'
 import cors from 'cors'
 import helmet from 'helmet'
 import compression from 'compression'
 import morgan from 'morgan'
+import { getUploadsRoot } from './utils/uploadPath.js'
 
-const __filename = fileURLToPath(import.meta.url)
-const __dirname = path.dirname(__filename)
-const backendUploadsDir = path.resolve(__dirname, '../uploads')
+const backendUploadsDir = getUploadsRoot()
 
 import { errorHandler } from './middleware/errorHandler.js'
 import { apiLimiter } from './middleware/rateLimiter.js'
@@ -21,6 +19,7 @@ import pageRoutes from './routes/pageRoutes.js'
 import clientRoutes from './routes/clientRoutes.js'
 import { opsRouter } from './routes/opsRoutes.js'
 import { swaggerRouter } from './routes/swaggerRoutes.js'
+import { verifyToken, requireAdmin } from './middleware/auth.js'
 import blogSetupRoutes from './routes/blogSetupRoutes.js'
 import invitationRoutes, { emailRoutes } from './routes/invitationRoutes.js'
 import internalRoutes from './routes/internalRoutes.js'
@@ -33,8 +32,41 @@ import { getEmbedScript, renderEdgeSSRBlog } from './controllers/universalIntegr
 
 const app = express()
 
-// Trust reverse proxies (Cloudflare, Nginx, Render, AWS) for accurate client IPs and rate limiting
+// Trust reverse proxies (Cloudflare, Nginx, Render, AWS, Hostinger) for accurate client IPs and rate limiting
 app.set('trust proxy', 1)
+
+function extractOrigin(str) {
+  if (!str) return null
+  try {
+    const hasProtocol = /^https?:\/\//i.test(str)
+    const url = new URL(hasProtocol ? str : `https://${str}`)
+    return url.origin.toLowerCase()
+  } catch {
+    return str.trim().toLowerCase().replace(/\/+$/, '')
+  }
+}
+
+function parseOrigins(raw) {
+  if (!raw) return []
+  return raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map(extractOrigin)
+    .filter(Boolean)
+}
+
+const configuredFrameAncestors = Array.from(
+  new Set([
+    "'self'",
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:3000',
+    ...parseOrigins(process.env.FRONTEND_URL),
+    ...parseOrigins(process.env.PUBLIC_FRONTEND_URL),
+    ...parseOrigins(process.env.ALLOWED_ORIGINS),
+  ])
+)
 
 // Security headers (Allow embedding uploads into frontend iframes, object tags, Swagger CDN & video players)
 app.use(
@@ -62,7 +94,7 @@ app.use(
           'https://fonts.googleapis.com',
         ],
         fontSrc: ["'self'", 'https://fonts.gstatic.com', 'https://cdnjs.cloudflare.com', 'https://unpkg.com', 'data:'],
-        frameAncestors: ["'self'", 'http://localhost:5173', 'http://127.0.0.1:5173', 'http://localhost:3000'],
+        frameAncestors: configuredFrameAncestors,
         objectSrc: ["'self'", 'blob:', 'data:'],
         imgSrc: [
           "'self'",
@@ -85,33 +117,14 @@ app.use(
 app.use(compression())
 
 // CORS configuration: Safe multi-origin and client-domain support without wildcard *
-function extractOrigin(str) {
-  if (!str) return null
-  try {
-    const hasProtocol = /^https?:\/\//i.test(str)
-    const url = new URL(hasProtocol ? str : `https://${str}`)
-    return url.origin.toLowerCase()
-  } catch {
-    return str.trim().toLowerCase().replace(/\/+$/, '')
-  }
-}
-
-function parseOrigins(raw) {
-  if (!raw) return []
-  return raw
-    .split(/[,;\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map(extractOrigin)
-    .filter(Boolean)
-}
-
 const staticAllowedOrigins = new Set([
   ...parseOrigins(process.env.FRONTEND_URL),
+  ...parseOrigins(process.env.PUBLIC_FRONTEND_URL),
+  ...parseOrigins(process.env.BACKEND_URL),
   ...parseOrigins(process.env.ALLOWED_ORIGINS),
   ...parseOrigins(process.env.CLIENT_DOMAINS),
-  'https://cms-frontend-wgwj.onrender.com',
-  'https://cms-backend-3fdr.onrender.com',
+  'https://hostyourblog.in',
+  'https://www.hostyourblog.in',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
   'http://localhost:3000',
@@ -126,10 +139,7 @@ async function isOriginAllowed(origin) {
   // 1. Configured origins whitelist (FRONTEND_URL, ALLOWED_ORIGINS, CLIENT_DOMAINS)
   if (staticAllowedOrigins.has(normalizedOrigin)) return true
 
-  // 2. Allow Render cloud deployments
-  if (normalizedOrigin.endsWith('.onrender.com')) return true
-
-  // 3. Local development origins
+  // 2. Local development origins
   if (process.env.NODE_ENV !== 'production') {
     if (normalizedOrigin.startsWith('http://localhost:') || normalizedOrigin.startsWith('http://127.0.0.1:')) {
       return true
@@ -294,13 +304,13 @@ app.get('/api/v1', (req, res) => {
 // Mount API route groups
 const apiPrefix = process.env.API_PREFIX || '/api/v1'
 
-// Mount Swagger interactive documentation and openapi.json
+// Mount Swagger interactive documentation and openapi.json (SuperAdmin only)
 app.use(apiPrefix, swaggerRouter)
-app.get('/api-docs', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/swagger', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/swagger-ui', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/docs', (req, res) => res.redirect(`${apiPrefix}/docs`))
-app.get('/openapi.json', (req, res) => res.redirect(`${apiPrefix}/openapi.json`))
+app.get('/api-docs', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/swagger', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/swagger-ui', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/docs', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/docs`))
+app.get('/openapi.json', verifyToken, requireAdmin, (req, res) => res.redirect(`${apiPrefix}/openapi.json`))
 
 app.use(`${apiPrefix}/auth`, authRoutes)
 app.use(`${apiPrefix}/posts`, postRoutes)

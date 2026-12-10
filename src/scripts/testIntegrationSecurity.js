@@ -345,10 +345,10 @@ await test('Response structure preserves standard envelope { success, message, d
 console.log('\n--- Testing Priority 3: Multi-Origin CORS & Security ---')
 
 await test('getPrimaryFrontendUrl handles comma-separated FRONTEND_URL without duplicates or malformed URL', async () => {
-  process.env.FRONTEND_URL = 'https://deotech-cms.onrender.com, https://workleisure.in, https://client2.com'
+  process.env.FRONTEND_URL = 'https://hostyourblog.in, https://workleisure.in, https://client2.com'
 
   const primary = getPrimaryFrontendUrl()
-  assert.equal(primary, 'https://deotech-cms.onrender.com')
+  assert.equal(primary, 'https://hostyourblog.in')
   assert.ok(!primary.includes(','))
 })
 
@@ -358,7 +358,7 @@ await test('getPrimaryFrontendUrl handles comma-separated FRONTEND_URL without d
 console.log('\n--- Testing Priority 4: Email Welcome Registration & Credential Protection ---')
 
 await test('sendWelcomeRegistrationEmail generates valid email with clean login URL', async () => {
-  process.env.FRONTEND_URL = 'https://deotech-cms.onrender.com, https://workleisure.in'
+  process.env.FRONTEND_URL = 'https://hostyourblog.in, https://workleisure.in'
 
   const result = await sendWelcomeRegistrationEmail({
     email: 'test-admin@tenant-alpha.com',
@@ -846,7 +846,7 @@ await test('sendTeamInvitationEmail dispatches unified invitation with accept to
     name: 'New Writer',
     role: 'Content Writer',
     websiteName: 'Deotech TechHub',
-    inviteUrl: 'https://cms-frontend-wgwj.onrender.com/accept-invitation?token=testtoken123',
+    inviteUrl: 'https://hostyourblog.in/accept-invitation?token=testtoken123',
     inviterName: 'Lead Editor',
     expiresInDays: 7,
   })
@@ -878,7 +878,7 @@ await test('sendAccountNotificationEmail dispatches account alert', async () => 
     name: 'Alex Member',
     title: 'Workspace Role Updated',
     message: 'Your role has been upgraded to Senior Editor.',
-    actionUrl: 'https://cms-frontend-wgwj.onrender.com/blog-posts',
+    actionUrl: 'https://hostyourblog.in/blog-posts',
   })
   assert.equal(result.success, true)
 })

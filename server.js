@@ -8,6 +8,7 @@ import logger from './src/utils/logger.js'
 import { verifyEmailTransport } from './src/services/emailService.js'
 import { startWebhookRetryDaemon } from './src/services/webhookService.js'
 import { startScheduledPostDaemon } from './src/services/scheduledPostService.js'
+import { verifyUploadsStorage } from './src/utils/uploadPath.js'
 
 const PORT = process.env.PORT || 5000
 
@@ -29,6 +30,14 @@ async function startServer() {
       logger.info(`  Health Check: http://localhost:${PORT}/api/v1/health`)
       logger.info(`  API Base: http://localhost:${PORT}/api/v1`)
       logger.info(`====================================================`)
+
+      // Verify configured upload storage path safely without modifying existing uploads
+      const storageStatus = verifyUploadsStorage()
+      if (storageStatus.warning) {
+        logger.warn(`[Upload Storage] ${storageStatus.warning}`)
+      } else {
+        logger.info(`[Upload Storage] Verified writable directory: ${storageStatus.uploadsRoot}`)
+      }
 
       // Non-blocking diagnostic SMTP connection test on startup
       verifyEmailTransport().catch((err) => {

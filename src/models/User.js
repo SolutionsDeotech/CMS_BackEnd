@@ -75,6 +75,15 @@ const userSchema = new mongoose.Schema(
       enum: ['active', 'pending_invite', 'deactivated'],
       default: 'active',
     },
+    emailVerified: {
+      type: Boolean,
+      default: true,
+    },
+    activationToken: {
+      type: String,
+      select: false,
+    },
+    activationExpires: Date,
     clientId: {
       type: String,
       default: '',

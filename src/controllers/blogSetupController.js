@@ -15,7 +15,7 @@ import {
   sendWriterInvitationEmail,
   getPrimaryFrontendUrl,
 } from '../services/emailService.js'
-import { isGlobalAdminUser } from '../middleware/auth.js'
+import { isGlobalAdminUser, resolveAuthorizedTargetClientId, clearUserCache } from '../middleware/auth.js'
 
 // In-memory configurations for Blog Home & Widgets
 const defaultHomeSettings = {
@@ -241,22 +241,27 @@ export function sanitizeIntegrationConfigs(configs) {
   return merged
 }
 
-function resolveScopedClientId(req, explicitClientId = null) {
-  if (req.user && !isGlobalAdminUser(req.user) && req.user.clientId) {
-    return req.user.clientId
+async function resolveScopedClientId(req, explicitClientId = null) {
+  const requested = explicitClientId || req.query?.clientId || req.body?.clientId
+  if (req.user && !isGlobalAdminUser(req.user)) {
+    const { allowed, clientId } = await resolveAuthorizedTargetClientId(req.user, requested)
+    if (!allowed) {
+      throw new AppError('Forbidden: You are not authorized to access this client.', 403)
+    }
+    return clientId || 'global'
   }
-  return explicitClientId || req.query?.clientId || req.body?.clientId || req.user?.clientId || 'global'
+  return requested || req.user?.clientId || 'global'
 }
 
 // --- Home Settings Endpoints ---
 export const getBlogHomeSettings = asyncHandler(async (req, res) => {
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const settings = await getBlogSetupSetting('home-settings', clientId, defaultHomeSettings)
   return sendSuccess(res, settings, 'Blog homepage settings retrieved')
 })
 
 export const updateBlogHomeSettings = asyncHandler(async (req, res) => {
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const current = await getBlogSetupSetting('home-settings', clientId, defaultHomeSettings)
   const settings = { ...current, ...req.body }
   await saveBlogSetupSetting('home-settings', clientId, settings)
@@ -265,13 +270,13 @@ export const updateBlogHomeSettings = asyncHandler(async (req, res) => {
 
 // --- Comment Policies & Moderation Settings Endpoints ---
 export const getCommentSettings = asyncHandler(async (req, res) => {
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const settings = await getBlogSetupSetting('comment-settings', clientId, defaultCommentSettings)
   return sendSuccess(res, settings, 'Comment policy settings retrieved')
 })
 
 export const updateCommentSettings = asyncHandler(async (req, res) => {
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const current = await getBlogSetupSetting('comment-settings', clientId, defaultCommentSettings)
   const settings = { ...current, ...req.body }
   await saveBlogSetupSetting('comment-settings', clientId, settings)
@@ -280,7 +285,7 @@ export const updateCommentSettings = asyncHandler(async (req, res) => {
 
 // --- Third-Party Integrations Endpoints ---
 export const getIntegrations = asyncHandler(async (req, res) => {
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const rawConfigs = await getBlogSetupSetting('integration-settings', clientId, defaultIntegrations)
   const configs = sanitizeIntegrationConfigs(rawConfigs)
   return sendSuccess(res, configs, 'Integrations configurations retrieved')
@@ -288,7 +293,7 @@ export const getIntegrations = asyncHandler(async (req, res) => {
 
 export const updateIntegration = asyncHandler(async (req, res, next) => {
   const { serviceKey } = req.params
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const rawConfigs = await getBlogSetupSetting('integration-settings', clientId, defaultIntegrations)
   const configs = sanitizeIntegrationConfigs(rawConfigs)
 
@@ -876,6 +881,11 @@ export const deleteWriter = asyncHandler(async (req, res, next) => {
     return next(new AppError('Tenant Isolation: You cannot delete users belonging to another tenant.', 403))
   }
 
+  clearUserCache(target._id)
+  if (target.id) clearUserCache(target.id)
+  if (target.customId) clearUserCache(target.customId)
+  if (target.email) clearUserCache(target.email.toLowerCase())
+
   if (isDbConnected()) {
     await User.findByIdAndDelete(target._id)
     return sendSuccess(res, null, 'User profile removed successfully')
@@ -1020,7 +1030,8 @@ export const inviteTeamMember = asyncHandler(async (req, res, next) => {
         userType: role,
         permission: 'Limited Access',
         clientId: targetClientId,
-        status: 'active',
+        status: ['Client Admin', 'OwnerAdmin'].includes(role) ? 'pending_invite' : 'active',
+        emailVerified: !['Client Admin', 'OwnerAdmin'].includes(role),
         mustChangePassword: true,
         createdBy: user?._id || null,
         createdByEmail: user?.email?.toLowerCase() || '',
@@ -1059,7 +1070,8 @@ export const inviteTeamMember = asyncHandler(async (req, res, next) => {
         userType: role,
         permission: 'Limited Access',
         clientId: targetClientId,
-        status: 'active',
+        status: ['Client Admin', 'OwnerAdmin'].includes(role) ? 'pending_invite' : 'active',
+        emailVerified: !['Client Admin', 'OwnerAdmin'].includes(role),
         mustChangePassword: true,
         createdBy: user?._id || null,
         createdByEmail: user?.email?.toLowerCase() || '',
@@ -1187,7 +1199,7 @@ export const updateTeamMemberPermissions = asyncHandler(async (req, res, next) =
 // --- Content library utilities used by the Blog Setup import/export screen ---
 export const importPosts = asyncHandler(async (req, res, next) => {
   const { posts } = req.body
-  const clientId = resolveScopedClientId(req, req.body?.clientId)
+  const clientId = await resolveScopedClientId(req, req.body?.clientId)
   if (!Array.isArray(posts) || posts.length === 0) {
     return next(new AppError('Please provide at least one post to import', 400))
   }
@@ -1222,7 +1234,7 @@ export const importPosts = asyncHandler(async (req, res, next) => {
 
 export const exportPosts = asyncHandler(async (req, res) => {
   const { scope = 'all', includeMetadata = 'true' } = req.query
-  const clientId = resolveScopedClientId(req)
+  const clientId = await resolveScopedClientId(req)
   const allowedStatuses = scope === 'published'
     ? ['published']
     : scope === 'drafts'
@@ -1301,7 +1313,7 @@ export const publishInstagramPost = asyncHandler(async (req, res, next) => {
     carouselImages = [],
     hashtags = '',
   } = req.body
-  const clientId = resolveScopedClientId(req, req.body?.clientId)
+  const clientId = await resolveScopedClientId(req, req.body?.clientId)
 
   if (!caption || !caption.trim()) {
     return next(new AppError('Caption is required to publish an Instagram post', 400))

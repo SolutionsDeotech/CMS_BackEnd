@@ -63,7 +63,7 @@ async function runPersistenceTests() {
           <body>
             <div id="deotech-blog-feed" data-client-id="test-client-strict-sep" data-base-path="/blog"></div>
             <div id="ssr-container"><h1>SSR Pre-rendered Content</h1></div>
-            <script src="https://cms-backend-3fdr.onrender.com/embed/v1/blog.js" async></script>
+            <script src="https://api.hostyourblog.in/embed/v1/blog.js" async></script>
           </body>
         </html>
       `)

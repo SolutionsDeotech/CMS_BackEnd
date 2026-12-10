@@ -660,8 +660,8 @@ export function isLocalhostUrl(urlStr) {
 /**
  * Standard live production fallback URL for the CMS Frontend & Backend
  */
-export const PRODUCTION_FRONTEND_URL = 'https://cms-frontend-wgwj.onrender.com'
-export const PRODUCTION_BACKEND_URL = 'https://cms-backend-3fdr.onrender.com'
+export const PRODUCTION_FRONTEND_URL = (process.env.PUBLIC_FRONTEND_URL || process.env.FRONTEND_URL?.split(',')[0]?.trim() || 'https://hostyourblog.in').replace(/\/+$/, '')
+export const PRODUCTION_BACKEND_URL = (process.env.BACKEND_URL || '').replace(/\/+$/, '')
 
 /**
  * Ensures a URL is publicly accessible over the internet.
@@ -908,6 +908,53 @@ export async function sendWelcomeRegistrationEmail({ email, name, role = 'User',
     subject,
     html,
     type: 'welcome_registration',
+    metadata: { name, role, clientName },
+  })
+}
+
+export async function sendAccountActivationEmail({ email, name, role = 'Client Admin', activationUrl, clientName }) {
+  const subject = `Activate your Deotech CMS account${clientName ? ` for ${clientName}` : ''}`
+  const targetUrl = ensurePublicUrl(activationUrl)
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; background: #ffffff;">
+      <div style="text-align: center; margin-bottom: 24px;">
+        <h1 style="color: #691717; margin: 0; font-size: 24px;">Deotech CMS</h1>
+        <p style="color: #6b7280; font-size: 14px; margin-top: 4px;">Account Email Activation</p>
+      </div>
+
+      <h2 style="color: #111827; font-size: 18px;">Hello ${name || 'Admin'},</h2>
+      <p style="color: #374151; font-size: 14px; line-height: 1.6;">
+        An account with the role of <strong>${role}</strong>${clientName ? ` for <strong>${clientName}</strong>` : ''} has been created for you.
+      </p>
+      <p style="color: #374151; font-size: 14px; line-height: 1.6;">
+        Please activate your email address before signing in. This activation link expires in 24 hours.
+      </p>
+
+      <div style="text-align: center; margin: 32px 0;">
+        <a href="${targetUrl}" style="background-color: #691717; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 8px; font-weight: 600; font-size: 14px; display: inline-block;">
+          Activate Account
+        </a>
+      </div>
+
+      <p style="color: #6b7280; font-size: 12px; line-height: 1.5; word-break: break-all;">
+        If the button does not work, copy and paste this link into your browser:<br />
+        <a href="${targetUrl}" style="color: #691717;">${targetUrl}</a>
+      </p>
+
+      <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 24px 0;" />
+
+      <p style="color: #9ca3af; font-size: 12px; text-align: center; margin: 0;">
+        &copy; ${new Date().getFullYear()} Deotech Solutions. All rights reserved.
+      </p>
+    </div>
+  `
+
+  return sendEmail({
+    to: email,
+    subject,
+    html,
+    type: 'account_activation',
     metadata: { name, role, clientName },
   })
 }
